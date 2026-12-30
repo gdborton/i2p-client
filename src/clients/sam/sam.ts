@@ -192,6 +192,39 @@ export type SubsessionOptions = {
   header?: boolean;
 };
 
+export type DatagramSendOptions = {
+  /** RAW sessions only. */
+  protocol?: number;
+  sendTags?: number;
+  tagThreshold?: number;
+  expires?: number;
+  sendLeaseSet?: boolean;
+};
+
+function buildDatagramOptionString(
+  options: DatagramSendOptions | undefined,
+  allowProtocol: boolean,
+): string {
+  if (!options) return "";
+  const parts: string[] = [];
+  if (allowProtocol && options.protocol !== undefined) {
+    parts.push(`PROTOCOL=${options.protocol}`);
+  }
+  if (options.sendTags !== undefined) {
+    parts.push(`SEND_TAGS=${options.sendTags}`);
+  }
+  if (options.tagThreshold !== undefined) {
+    parts.push(`TAG_THRESHOLD=${options.tagThreshold}`);
+  }
+  if (options.expires !== undefined) {
+    parts.push(`EXPIRES=${options.expires}`);
+  }
+  if (options.sendLeaseSet !== undefined) {
+    parts.push(`SEND_LEASESET=${options.sendLeaseSet ? "true" : "false"}`);
+  }
+  return parts.length > 0 ? ` ${parts.join(" ")}` : "";
+}
+
 const LOOKUP_CACHE_TTL_MS = 5 * 60 * 1000;
 const cachedLookups = new QuickLRU<string, { value: string; expiresAt: number }>({
   maxSize: 1000,
@@ -1741,13 +1774,17 @@ export class RawDatagramSession extends (EventEmitter as new () => TypedEmitter<
     fromPort: number,
     destinationPort: number,
     payload: Buffer,
+    options?: DatagramSendOptions,
   ) {
     const normalizedDestination = normalizeDestination(destination);
 
     // Build header as plain string first
     const protocolOption =
-      this.protocol !== 18 ? ` PROTOCOL=${this.protocol}` : "";
-    const headerStr = `3.0 ${this.id} ${normalizedDestination} FROM_PORT=${fromPort} TO_PORT=${destinationPort}${protocolOption}\n`;
+      options?.protocol === undefined && this.protocol !== 18
+        ? ` PROTOCOL=${this.protocol}`
+        : "";
+    const optionString = buildDatagramOptionString(options, true);
+    const headerStr = `3.0 ${this.id} ${normalizedDestination} FROM_PORT=${fromPort} TO_PORT=${destinationPort}${protocolOption}${optionString}\n`;
     const header = Buffer.from(headerStr);
     const message = Buffer.concat([header, payload]);
     this.socket.send(message, this.port, this.host);
@@ -1835,11 +1872,13 @@ export class RepliableDatagramSession extends (EventEmitter as new () => TypedEm
     sourcePort: number,
     destinationPort: number,
     payload: Buffer,
+    options?: DatagramSendOptions,
   ) {
     const normalizedDestination = normalizeDestination(destination);
+    const optionString = buildDatagramOptionString(options, false);
 
     // Build header as plain string first
-    const headerStr = `3.0 ${this.id} ${normalizedDestination} FROM_PORT=${sourcePort} TO_PORT=${destinationPort}\n`;
+    const headerStr = `3.0 ${this.id} ${normalizedDestination} FROM_PORT=${sourcePort} TO_PORT=${destinationPort}${optionString}\n`;
 
     const header = Buffer.from(headerStr);
     const message = Buffer.concat([header, payload]);

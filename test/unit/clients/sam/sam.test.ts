@@ -1540,6 +1540,49 @@ describe("SAM client with fake server", () => {
       expect(headerEvent.protocol).toBe(7);
     });
 
+    it("appends SAM 3.3 datagram send options to repliable and raw headers", async () => {
+      const sam = await startServer();
+      const primary = makePrimary(sam);
+      const datagramSession = await withTimeout(
+        primary.getOrCreateSubsession("app", "DATAGRAM"),
+      );
+      await datagramSession.sendRepliableDatagram(
+        "example.i2p",
+        1,
+        2,
+        Buffer.from("one"),
+        {
+          sendTags: 12,
+          tagThreshold: 8,
+          expires: 30,
+          sendLeaseSet: false,
+        },
+      );
+      const repliableDatagram = await sam.waitForUdpDatagram();
+      const repliableHeader = repliableDatagram.toString("utf8").split("\n")[0];
+      expect(repliableHeader).toContain("SEND_TAGS=12");
+      expect(repliableHeader).toContain("TAG_THRESHOLD=8");
+      expect(repliableHeader).toContain("EXPIRES=30");
+      expect(repliableHeader).toContain("SEND_LEASESET=false");
+
+      const rawSession = await withTimeout(
+        primary.getOrCreateSubsession("raw-app", "RAW"),
+      );
+      rawSession.sendRawDatagram(
+        "example.i2p",
+        1,
+        2,
+        Buffer.from("two"),
+        { protocol: 7, expires: 5 },
+      );
+      const rawDatagram = await sam.waitForUdpDatagram((datagram) =>
+        datagram.toString("utf8").endsWith("\ntwo"),
+      );
+      const rawHeader = rawDatagram.toString("utf8").split("\n")[0];
+      expect(rawHeader).toContain("PROTOCOL=7");
+      expect(rawHeader).toContain("EXPIRES=5");
+    });
+
     it("delivers repliable datagrams on wildcard sessions", async () => {
       const sam = await startServer();
       const primary = makePrimary(sam);
