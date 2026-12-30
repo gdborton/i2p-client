@@ -639,31 +639,33 @@ export class I2CPSession extends (EventEmitter as new () => TypedEmitter<Events>
       throw new Error("Invalid destination string");
     if (!destString.includes(".i2p"))
       throw new Error("Invalid destination host string");
+    if (!this.sessionId) throw new Error("Session not started yet");
+    const sessionId = this.sessionId;
     const cached = lookupCache.get(destString);
     if (cached) return Promise.resolve(cached);
-    return new Promise(async (resolve, reject) => {
-      if (!this.sessionId) throw new Error("Session not started yet");
+    return new Promise((resolve, reject) => {
       const lookupId = this.generateLookupId();
-      const timeout = setTimeout(() => {
-        reject(new Error("timeout"));
-      }, 10_000);
-      let resolved = false;
-      let rejected = false;
+      let timeout: NodeJS.Timeout;
+      let settled = false;
       const cleanup = () => {
         clearTimeout(timeout);
         this.lookupHandlers.delete(lookupId);
-        if (resolved || rejected) throw new Error("Promise already settled.");
       };
       const resolveFn = (destination: Buffer) => {
+        if (settled) return;
+        settled = true;
         cleanup();
-        resolved = true;
         resolve(destination);
       };
       const rejectFn = (reason: Error) => {
+        if (settled) return;
+        settled = true;
         cleanup();
-        rejected = true;
         reject(reason);
       };
+      timeout = setTimeout(() => {
+        rejectFn(new Error("timeout"));
+      }, 10_000);
       this.lookupHandlers.set(lookupId, [destString, resolveFn, rejectFn]);
       const requestIdBuffer = Buffer.alloc(4);
       requestIdBuffer.writeUInt32BE(lookupId, 0);
@@ -671,7 +673,7 @@ export class I2CPSession extends (EventEmitter as new () => TypedEmitter<Events>
       timeoutBuffer.writeUInt32BE(10_000, 0); // ms
       const requestTypeBuffer = Buffer.from([0x01]); // host name string
       const lookupPayload = Buffer.concat([
-        this.sessionId,
+        sessionId,
         requestIdBuffer,
         timeoutBuffer,
         requestTypeBuffer,
