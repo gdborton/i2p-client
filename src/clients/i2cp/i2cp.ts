@@ -590,7 +590,6 @@ export class I2CPSession extends (EventEmitter as new () => TypedEmitter<Events>
 
   public close() {
     if (this.closed) return;
-    this.closed = true;
     this.clearReconnectTimer();
     if (this.sessionId) {
       try {
@@ -599,6 +598,7 @@ export class I2CPSession extends (EventEmitter as new () => TypedEmitter<Events>
         );
       } catch {}
     }
+    this.closed = true;
     for (const [, , reject] of Array.from(this.lookupHandlers.values())) {
       try {
         reject(new Error("I2CPSession closed"));
@@ -857,6 +857,13 @@ export class I2CPSession extends (EventEmitter as new () => TypedEmitter<Events>
   };
 
   private write(message: Buffer) {
+    if (
+      this.closed ||
+      this.socket.destroyed ||
+      this.socket.writableEnded
+    ) {
+      return;
+    }
     this.socket.write(message, (err) => {
       if (err) console.error("Error writing message:", err);
     });

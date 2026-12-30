@@ -135,10 +135,12 @@ describe("I2CP session framing and lifecycle", () => {
     await sleep(50);
     expect(getDateBody).toBeDefined();
     const body = getDateBody!;
-    expect(body.includes(Buffer.from("i2cp.username"))).toBe(true);
-    expect(body.includes(Buffer.from("alice"))).toBe(true);
-    expect(body.includes(Buffer.from("i2cp.password"))).toBe(true);
-    expect(body.includes(Buffer.from("secret"))).toBe(true);
+    const versionLength = body.readUInt8(0);
+    const { entries } = parseMapping(body, 1 + versionLength);
+    expect(entries).toEqual({
+      "i2cp.username": "alice",
+      "i2cp.password": "secret",
+    });
   });
 
   test("close() sends DestroySession, rejects pending lookups, and stops reconnecting", async () => {
