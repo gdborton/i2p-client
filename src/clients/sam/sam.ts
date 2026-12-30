@@ -860,6 +860,43 @@ class ControlSocket extends BaseSamSocket {
     });
   }
 
+  public removeSession(id: string): Promise<void> {
+    return this.enqueue(async () => {
+      return new Promise<void>((resolve, reject) => {
+        let timer: NodeJS.Timeout | undefined;
+        const cleanup = () => {
+          this.off("session", onSession);
+          this.off("sessionError", onSessionError);
+          this.off("error", onError);
+          this.off("close", onClose);
+          if (timer) clearTimeout(timer);
+        };
+        const fail = (err: Error) => {
+          cleanup();
+          reject(err);
+        };
+        const onSession = () => {
+          cleanup();
+          resolve();
+        };
+        const onSessionError = (err: Error) => fail(err);
+        const onError = (err: Error) => fail(err);
+        const onClose = () =>
+          fail(
+            new Error("SAM control connection closed during SESSION REMOVE"),
+          );
+        this.once("session", onSession);
+        this.once("sessionError", onSessionError);
+        this.once("error", onError);
+        this.once("close", onClose);
+        timer = setTimeout(() => {
+          fail(new Error("SESSION REMOVE timed out"));
+        }, this.sessionTimeoutMs);
+        this.socket.write(`SESSION REMOVE ID=${id}\n`);
+      });
+    });
+  }
+
   public close() {
     this.destroy();
   }
@@ -1351,7 +1388,7 @@ export class StreamSession extends (EventEmitter as new () => TypedEmitter<Strea
     acceptNext();
   }
 
-  public close() {
+  public closeLocal() {
     this.accepting = false;
     for (const socket of this.acceptingSockets) {
       try {
@@ -1360,6 +1397,25 @@ export class StreamSession extends (EventEmitter as new () => TypedEmitter<Strea
     }
     this.acceptingSockets.clear();
     this.removeAllListeners();
+  }
+
+  private closeHandler?: () => Promise<void> | void;
+  private closed = false;
+
+  public setCloseHandler(handler: () => Promise<void> | void) {
+    this.closeHandler = handler;
+  }
+
+  public async close(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+    const handler = this.closeHandler;
+    this.closeHandler = undefined;
+    try {
+      if (handler) await handler();
+    } finally {
+      this.closeLocal();
+    }
   }
 
   public createStream({
@@ -1594,12 +1650,31 @@ export class RawDatagramSession extends (EventEmitter as new () => TypedEmitter<
     );
   }
 
-  public close() {
+  public closeLocal() {
     this.datagramServer.close();
     try {
       this.socket.close();
     } catch {}
     this.removeAllListeners();
+  }
+
+  private closeHandler?: () => Promise<void> | void;
+  private closed = false;
+
+  public setCloseHandler(handler: () => Promise<void> | void) {
+    this.closeHandler = handler;
+  }
+
+  public async close(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+    const handler = this.closeHandler;
+    this.closeHandler = undefined;
+    try {
+      if (handler) await handler();
+    } finally {
+      this.closeLocal();
+    }
   }
   sendRawDatagram(
     destination: string,
@@ -1666,12 +1741,31 @@ export class RepliableDatagramSession extends (EventEmitter as new () => TypedEm
     );
   }
 
-  public close() {
+  public closeLocal() {
     this.datagramServer.close();
     try {
       this.socket.close();
     } catch {}
     this.removeAllListeners();
+  }
+
+  private closeHandler?: () => Promise<void> | void;
+  private closed = false;
+
+  public setCloseHandler(handler: () => Promise<void> | void) {
+    this.closeHandler = handler;
+  }
+
+  public async close(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+    const handler = this.closeHandler;
+    this.closeHandler = undefined;
+    try {
+      if (handler) await handler();
+    } finally {
+      this.closeLocal();
+    }
   }
 
   public async sendRepliableDatagram(
@@ -1814,10 +1908,19 @@ export class PrimarySession {
       })
       .then((subsession) => {
         if (this.closed) {
-          subsession.close();
+          subsession.closeLocal();
           throw new Error("PrimarySession is closed");
         }
         this.subsessions.add(subsession);
+        subsession.setCloseHandler(async () => {
+          try {
+            await this.controlSocket.removeSession(id);
+          } finally {
+            this.subsessionMap.delete(cacheKey);
+            this.usedListenPorts.get(type)?.delete(allocatedPort);
+            this.subsessions.delete(subsession);
+          }
+        });
         return subsession;
       })
       .catch((error) => {
@@ -1841,12 +1944,12 @@ export class PrimarySession {
     if (this.closed) return;
     this.closed = true;
     for (const subsession of this.subsessions) {
-      subsession.close();
+      subsession.closeLocal();
     }
     this.subsessions.clear();
     for (const pending of this.subsessionMap.values()) {
       void pending.then(
-        (subsession) => subsession.close(),
+        (subsession) => subsession.closeLocal(),
         () => {},
       );
     }

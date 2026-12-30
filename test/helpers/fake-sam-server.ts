@@ -285,6 +285,14 @@ export class FakeSamServer extends EventEmitter {
         );
         return;
       }
+      case "SESSION REMOVE": {
+        const sessionId = command.args.ID ?? "";
+        const idPart = sessionId ? ` ID="${sessionId}"` : "";
+        respond(
+          `SESSION STATUS RESULT=${this.sessionAddResult}${idPart}\n`,
+        );
+        return;
+      }
       case "STREAM CONNECT": {
         if (this.onStreamConnect) {
           void Promise.resolve(

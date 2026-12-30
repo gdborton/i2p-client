@@ -584,6 +584,33 @@ describe("SAM client with fake server", () => {
       expect(rawPorts).toContain("0");
     });
 
+    it("sends SESSION REMOVE and allows recreating a closed subsession", async () => {
+      const sam = await startServer();
+      const primary = makePrimary(sam);
+
+      const first = await withTimeout(
+        primary.getOrCreateSubsession("recreate", "DATAGRAM", 13),
+      );
+      await withTimeout(first.close());
+      expect(
+        sam.commands.some(
+          (cmd) =>
+            cmd.name === "SESSION REMOVE" &&
+            (cmd.args.ID ?? "").startsWith("recreate-DATAGRAM-"),
+        ),
+      ).toBe(true);
+
+      const second = await withTimeout(
+        primary.getOrCreateSubsession("recreate", "DATAGRAM", 13),
+      );
+      expect(second).not.toBe(first);
+      const addCommands = sam.commands.filter(
+        (cmd) =>
+          cmd.name === "SESSION ADD" && cmd.args.STYLE === "DATAGRAM",
+      );
+      expect(addCommands).toHaveLength(2);
+    });
+
     it("rejects invalid session option keys", async () => {
       const sam = await startServer();
       expect(
