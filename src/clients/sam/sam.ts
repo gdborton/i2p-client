@@ -416,7 +416,13 @@ abstract class BaseSamSocket extends EventEmitter {
   // I dunno if we actually want to do this...
   destroy() {
     if (!this.socket.destroyed) {
-      this.socket.end("QUIT\n");
+      if (this.hasStream) {
+        // STREAM CONNECT/ACCEPT sockets carry application data, not SAM
+        // commands; destroy directly instead of writing QUIT into the stream.
+        this.socket.destroy();
+      } else {
+        this.socket.end("QUIT\n");
+      }
     }
     return this.socket;
   }

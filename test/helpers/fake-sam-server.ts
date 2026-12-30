@@ -399,6 +399,29 @@ export class FakeSamServer extends EventEmitter {
     });
   }
 
+  public waitForStreamData(
+    predicate: (connectionId: number, data: Buffer) => boolean,
+    timeoutMs = 2000,
+  ): Promise<Buffer> {
+    const existing = this.streamData.find((entry) =>
+      predicate(entry.connectionId, entry.data),
+    );
+    if (existing) return Promise.resolve(existing.data);
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.off("streamData", onData);
+        reject(new Error("Timed out waiting for stream data"));
+      }, timeoutMs);
+      const onData = (connectionId: number, data: Buffer) => {
+        if (!predicate(connectionId, data)) return;
+        clearTimeout(timer);
+        this.off("streamData", onData);
+        resolve(data);
+      };
+      this.on("streamData", onData);
+    });
+  }
+
   public waitForUdpDatagram(
     predicate: (datagram: Buffer) => boolean = () => true,
     timeoutMs = 2000,

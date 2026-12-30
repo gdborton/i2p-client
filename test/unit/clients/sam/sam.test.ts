@@ -130,6 +130,24 @@ describe("SAM client with fake server", () => {
   });
 
   describe("stream connection framing", () => {
+    it("does not send QUIT bytes into an established stream", async () => {
+      const sam = await startServer();
+      const primary = makePrimary(sam);
+      const streamSession = await withTimeout(
+        primary.getOrCreateSubsession("app", "STREAM"),
+      );
+      const stream = await withTimeout(
+        streamSession.createStream({
+          destination: "DEST",
+          fromPort: 0,
+          toPort: 0,
+        }),
+      );
+      stream.destroy();
+      await sleep(50);
+      expect(sam.streamData).toHaveLength(0);
+    });
+
     it("preserves payload sent in the same chunk as STREAM STATUS OK", async () => {
       const sam = await startServer();
       sam.onStreamConnect = (connection, _command, s) => {
