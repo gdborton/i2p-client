@@ -54,5 +54,19 @@ describe("sam-utils", () => {
         type: "SESSION STATUS",
       });
     });
+
+    it("should parse escaped quotes and backslashes in quoted values", () => {
+      expect(
+        parseMessage(
+          'SESSION STATUS RESULT=I2P_ERROR MESSAGE="bad \\"key\\" C:\\\\path"',
+        ),
+      ).toEqual({
+        args: {
+          MESSAGE: 'bad "key" C:\\path',
+          RESULT: "I2P_ERROR",
+        },
+        type: "SESSION STATUS",
+      });
+    });
   });
 });

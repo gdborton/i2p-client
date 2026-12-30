@@ -141,11 +141,19 @@ const parseArgString = (argString: string): string[] => {
   const args: string[] = [];
   let currentArg = "";
   let inQuotes = false;
+  let escaped = false;
 
   for (let i = 0; i < argString.length; i++) {
     const char = argString[i];
 
-    if (char === '"') {
+    if (escaped) {
+      currentArg += char;
+      escaped = false;
+    } else if (char === "\\") {
+      // Keep the escape sequence intact for JSON.parse() to decode.
+      currentArg += char;
+      escaped = true;
+    } else if (char === '"') {
       inQuotes = !inQuotes; // Toggle the inQuotes flag
       currentArg += char;
     } else if (char === " " && !inQuotes) {
