@@ -35,12 +35,13 @@ const withTimeout = <T>(promise: Promise<T>, timeoutMs = 500): Promise<T> => {
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 describe("SAM client with fake server", () => {
-  let server: FakeSamServer | undefined;
+  let servers: FakeSamServer[] = [];
   let sessions: PrimarySession[] = [];
   let sockets: StreamAcceptSocket[] = [];
 
   const startServer = async () => {
-    server = await FakeSamServer.start();
+    const server = await FakeSamServer.start();
+    servers.push(server);
     return server;
   };
 
@@ -69,10 +70,10 @@ describe("SAM client with fake server", () => {
       } catch {}
     }
     sessions = [];
-    if (server) {
-      await server.close();
-      server = undefined;
+    for (const fakeServer of servers) {
+      await fakeServer.close();
     }
+    servers = [];
   });
 
   describe("handshake and session errors", () => {
@@ -519,6 +520,97 @@ describe("SAM client with fake server", () => {
         "AAAA",
       );
       expect(lookupCount).toBe(1);
+    });
+
+    it("deduplicates concurrent lookups for the same name", async () => {
+      const sam = await startServer();
+      const primary = makePrimary(sam);
+      let lookupCount = 0;
+      sam.namingLookupHandler = (command, s) => {
+        lookupCount++;
+        setTimeout(() => {
+          s.respondToCommand(
+            command,
+            `NAMING REPLY RESULT=OK NAME=${command.args.NAME} VALUE=AAAA\n`,
+          );
+        }, 10);
+      };
+
+      const first = primary.nameLookup("duplicate.i2p");
+      const second = primary.nameLookup("duplicate.i2p");
+      expect(await withTimeout(first)).toBe("AAAA");
+      expect(await withTimeout(second)).toBe("AAAA");
+      expect(lookupCount).toBe(1);
+    });
+
+    it("rejects pending lookups when the control socket closes", async () => {
+      const sam = await startServer();
+      const primary = makePrimary(sam);
+      sam.namingLookupHandler = () => {};
+
+      const lookup = primary.nameLookup("pending.i2p", 5000);
+      await sam.waitForCommand(
+        (command) =>
+          command.name === "NAMING LOOKUP" &&
+          command.args.NAME === "pending.i2p",
+      );
+      primary.close();
+      await expect(withTimeout(lookup, 300)).rejects.toThrow(/closed/i);
+    });
+
+    it("ignores late replies from timed-out lookups", async () => {
+      const sam = await startServer();
+      const primary = makePrimary(sam);
+      const requests: (typeof sam.commands)[number][] = [];
+      sam.namingLookupHandler = (command, s) => {
+        requests.push(command);
+        if (requests.length === 1) {
+          setTimeout(() => {
+            s.respondToCommand(
+              command,
+              "NAMING REPLY RESULT=OK NAME=late.i2p VALUE=OLD_\n",
+            );
+          }, 60);
+        } else if (requests.length >= 2) {
+          s.respondToCommand(
+            command,
+            "NAMING REPLY RESULT=OK NAME=late.i2p VALUE=NEW_\n",
+          );
+        }
+      };
+
+      await expect(
+        withTimeout(primary.nameLookup("late.i2p", 30), 300),
+      ).rejects.toThrow(/timed out/i);
+      const second = primary.nameLookup("late.i2p", 1000);
+      expect(await withTimeout(second, 500)).toBe("NEW_");
+      expect(requests.length).toBeGreaterThanOrEqual(2);
+    });
+
+    it("does not share cached lookups across different SAM servers", async () => {
+      const sam1 = await startServer();
+      const sam2 = await startServer();
+      const primary1 = makePrimary(sam1);
+      const primary2 = makePrimary(sam2);
+      sam1.namingLookupHandler = (command, s) => {
+        s.respondToCommand(
+          command,
+          `NAMING REPLY RESULT=OK NAME=${command.args.NAME} VALUE=AAAA\n`,
+        );
+      };
+      sam2.namingLookupHandler = (command, s) => {
+        s.respondToCommand(
+          command,
+          `NAMING REPLY RESULT=OK NAME=${command.args.NAME} VALUE=BBBB\n`,
+        );
+      };
+
+      expect(await withTimeout(primary1.nameLookup("shared.i2p"))).toBe(
+        "AAAA",
+      );
+      expect(await withTimeout(primary2.nameLookup("shared.i2p"))).toBe(
+        "BBBB",
+      );
     });
   });
 

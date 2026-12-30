@@ -129,6 +129,17 @@ type PendingLookup = {
   timer: NodeJS.Timeout;
 };
 
+type StaleWaiter = {
+  resolve: () => void;
+  reject: (error: Error) => void;
+  timer: NodeJS.Timeout;
+};
+
+type StaleLookupEntry = {
+  count: number;
+  waiters: StaleWaiter[];
+};
+
 abstract class BaseSamSocket extends EventEmitter {
   protected hasStream = false;
   public socket: Socket;
@@ -142,6 +153,7 @@ abstract class BaseSamSocket extends EventEmitter {
   private rejectHello?: (error: Error) => void;
   private readBuffer: Buffer = Buffer.alloc(0);
   private pendingLookups = new Map<string, Set<PendingLookup>>();
+  private staleLookups = new Map<string, StaleLookupEntry>();
 
   constructor(
     { host, port }: { host: string; port: number } = {
@@ -177,6 +189,9 @@ abstract class BaseSamSocket extends EventEmitter {
       this.failHello(
         new Error("SAM connection closed before handshake completed"),
       );
+      this.rejectPendingLookupsOnClose(
+        new Error("SAM connection closed during name lookup"),
+      );
       this.emit("close");
     });
     this.socket.connect({
@@ -210,6 +225,10 @@ abstract class BaseSamSocket extends EventEmitter {
     this.socket.write(Buffer.from("HELLO VERSION MIN=3.1 MAX=3.3\n"));
   }
 
+  private lookupCacheKey(name: string): string {
+    return `${this.host}:${this.port}:${name}`;
+  }
+
   public async performNameLookup(
     name: string,
     timeoutMs = 50_000,
@@ -225,18 +244,31 @@ abstract class BaseSamSocket extends EventEmitter {
     }
     await this.helloCompleted;
     if (name !== "ME") {
-      const cached = cachedLookups.get(name);
+      const cacheKey = this.lookupCacheKey(name);
+      const cached = cachedLookups.get(cacheKey);
       if (cached && cached.expiresAt > Date.now()) {
         return cached.value;
       }
-      if (cached) cachedLookups.delete(name);
+      if (cached) cachedLookups.delete(cacheKey);
+    }
+    while (this.staleLookups.has(name)) {
+      await this.waitForStaleLookup(name, timeoutMs);
+      if (name !== "ME") {
+        const cached = cachedLookups.get(this.lookupCacheKey(name));
+        if (cached && cached.expiresAt > Date.now()) {
+          return cached.value;
+        }
+      }
     }
     return new Promise((resolve, reject) => {
       const pending: PendingLookup = {
         resolve,
         reject,
         timer: setTimeout(() => {
-          this.removePendingLookup(name, pending);
+          const wasLastWaiter = this.removePendingLookup(name, pending);
+          if (wasLastWaiter) {
+            this.addStaleLookup(name);
+          }
           reject(new Error(`NAMING LOOKUP timed out for ${name}`));
         }, timeoutMs),
       };
@@ -244,19 +276,71 @@ abstract class BaseSamSocket extends EventEmitter {
       if (!pendingForName) {
         pendingForName = new Set();
         this.pendingLookups.set(name, pendingForName);
+        pendingForName.add(pending);
+        this.socket.write(`NAMING LOOKUP NAME=${name}\n`);
+      } else {
+        // The SAM protocol does not include a request ID in NAMING LOOKUP, so
+        // share the single outstanding request for this name.
+        pendingForName.add(pending);
       }
-      pendingForName.add(pending);
-      this.socket.write(`NAMING LOOKUP NAME=${name}\n`);
     });
   }
 
-  private removePendingLookup(name: string, pending: PendingLookup) {
+  private removePendingLookup(name: string, pending: PendingLookup): boolean {
     const pendingForName = this.pendingLookups.get(name);
-    if (!pendingForName) return;
+    if (!pendingForName) return false;
     pendingForName.delete(pending);
     if (pendingForName.size === 0) {
       this.pendingLookups.delete(name);
+      return true;
     }
+    return false;
+  }
+
+  private addStaleLookup(name: string) {
+    const existing = this.staleLookups.get(name);
+    if (existing) {
+      existing.count++;
+    } else {
+      this.staleLookups.set(name, { count: 1, waiters: [] });
+    }
+  }
+
+  private waitForStaleLookup(name: string, timeoutMs: number): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const entry = this.staleLookups.get(name);
+      if (!entry) {
+        resolve();
+        return;
+      }
+      const waiter: StaleWaiter = {
+        resolve,
+        reject,
+        timer: setTimeout(() => {
+          const index = entry.waiters.indexOf(waiter);
+          if (index !== -1) entry.waiters.splice(index, 1);
+          reject(new Error(`NAMING LOOKUP timed out for ${name}`));
+        }, timeoutMs),
+      };
+      entry.waiters.push(waiter);
+    });
+  }
+
+  private rejectPendingLookupsOnClose(error: Error) {
+    for (const pendingForName of this.pendingLookups.values()) {
+      for (const pending of pendingForName) {
+        clearTimeout(pending.timer);
+        pending.reject(error);
+      }
+    }
+    this.pendingLookups.clear();
+    for (const entry of this.staleLookups.values()) {
+      for (const waiter of entry.waiters) {
+        clearTimeout(waiter.timer);
+        waiter.reject(error);
+      }
+    }
+    this.staleLookups.clear();
   }
 
   private handleNamingReply(msg: {
@@ -271,6 +355,18 @@ abstract class BaseSamSocket extends EventEmitter {
     let pendingForName: Set<PendingLookup> | undefined;
     let lookupKey = name;
     if (name) {
+      const stale = this.staleLookups.get(name);
+      if (stale) {
+        stale.count--;
+        if (stale.count <= 0) {
+          this.staleLookups.delete(name);
+          for (const waiter of stale.waiters) {
+            clearTimeout(waiter.timer);
+            waiter.resolve();
+          }
+        }
+        return;
+      }
       pendingForName = this.pendingLookups.get(name);
     } else if (this.pendingLookups.size === 1) {
       lookupKey = this.pendingLookups.keys().next().value;
@@ -295,7 +391,7 @@ abstract class BaseSamSocket extends EventEmitter {
           value = addBase64Padding(value);
         }
         if (lookupKey !== "ME") {
-          cachedLookups.set(lookupKey, {
+          cachedLookups.set(this.lookupCacheKey(lookupKey), {
             value,
             expiresAt: Date.now() + LOOKUP_CACHE_TTL_MS,
           });
