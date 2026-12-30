@@ -27,17 +27,54 @@ export const createFetch = async (opts: {
     } else {
       parsed = input instanceof URL ? input : new URL(input.toString());
     }
-    const method =
-      init?.method || (input instanceof Request ? input.method : "GET");
+    const method = (
+      init?.method || (input instanceof Request ? input.method : "GET")
+    ).toUpperCase();
     const hostHeader = parsed.port
       ? `${parsed.hostname}:${parsed.port}`
       : parsed.hostname;
-    const content =
-      [
-        `${method} ${parsed.pathname}${parsed.search} HTTP/1.1`,
-        `Host: ${hostHeader}`,
-        "Connection: close",
-      ].join("\r\n") + "\r\n\r\n";
+    const requestHeaders = new Headers(
+      init?.headers ?? (input instanceof Request ? input.headers : undefined),
+    );
+    const normalizedHeaders = new Map<string, string>();
+    requestHeaders.forEach((value, key) => {
+      normalizedHeaders.set(key.toLowerCase(), value);
+    });
+    const bodyInit = init?.body;
+    let bodyBuffer: Buffer | undefined;
+    if (bodyInit !== undefined && bodyInit !== null) {
+      if (typeof bodyInit === "string") {
+        bodyBuffer = Buffer.from(bodyInit);
+      } else if (bodyInit instanceof URLSearchParams) {
+        bodyBuffer = Buffer.from(bodyInit.toString());
+      } else if (bodyInit instanceof Uint8Array) {
+        bodyBuffer = Buffer.from(bodyInit);
+      } else if (bodyInit instanceof ArrayBuffer) {
+        bodyBuffer = Buffer.from(bodyInit);
+      } else {
+        throw new Error("Unsupported request body type");
+      }
+    }
+    const headerLines: string[] = [];
+    if (!normalizedHeaders.has("host")) {
+      headerLines.push(`Host: ${hostHeader}`);
+    }
+    if (!normalizedHeaders.has("connection")) {
+      headerLines.push("Connection: close");
+    }
+    if (bodyBuffer && !normalizedHeaders.has("content-length")) {
+      headerLines.push(`Content-Length: ${bodyBuffer.byteLength}`);
+    }
+    for (const [key, value] of normalizedHeaders) {
+      headerLines.push(`${key}: ${value}`);
+    }
+    const head = [
+      `${method} ${parsed.pathname}${parsed.search} HTTP/1.1`,
+      ...headerLines,
+    ].join("\r\n") + "\r\n\r\n";
+    const content = bodyBuffer
+      ? Buffer.concat([Buffer.from(head), bodyBuffer])
+      : Buffer.from(head);
     return new Promise<Response>((resolve, reject) => {
       let settled = false;
       const fail = (error: Error) => {
@@ -110,7 +147,7 @@ export const createFetch = async (opts: {
           });
           stream.on("error", (error: Error) => fail(error));
           stream.on("close", finishOnClose);
-          stream.write(Buffer.from(content));
+          stream.write(content);
         } catch (error) {
           const e = error as Error;
           if (e.message && e.message.includes("CANT_REACH_PEER")) {

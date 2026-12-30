@@ -79,6 +79,41 @@ describe("createFetch with fake SAM server", () => {
     expect(connectCommand?.args.TO_PORT).toBe("80");
   });
 
+  it("forwards request headers and body", async () => {
+    const { sam, fetchFn } = await setup();
+    sam.onStreamConnect = (connection, _command, s) => {
+      const response = Buffer.from(
+        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+      );
+      s.completeStreamConnect(
+        connection,
+        Buffer.concat([Buffer.from("STREAM STATUS RESULT=OK\n"), response]),
+      );
+    };
+
+    const response = await withTimeout(
+      fetchFn("http://example.i2p/submit", {
+        method: "POST",
+        headers: {
+          "Content-Type": "text/plain",
+          "X-Test": "yes",
+        },
+        body: "payload",
+      }),
+    );
+    expect(await response.text()).toBe("ok");
+    const requestData = (
+      await sam.waitForStreamData((_id, data) =>
+        data.toString().includes("/submit"),
+      )
+    ).toString();
+    expect(requestData).toMatch(/^POST \/submit HTTP\/1\.1\r\n/);
+    expect(requestData).toMatch(/Content-Type: text\/plain/i);
+    expect(requestData).toMatch(/X-Test: yes/i);
+    expect(requestData).toMatch(/Content-Length: 7/i);
+    expect(requestData.endsWith("\r\n\r\npayload")).toBe(true);
+  });
+
   it("sends Connection: close so close-delimited responses finish", async () => {
     const { sam, fetchFn } = await setup();
     sam.onStreamConnect = (connection, _command, s) => {
