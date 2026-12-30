@@ -23,6 +23,20 @@ function addBase64Padding(str: string): string {
   return str + "=".repeat(4 - remainder);
 }
 
+function isVersionAtLeast(
+  version: string,
+  major: number,
+  minor: number,
+): boolean {
+  const [versionMajor, versionMinor] = version.split(".").map((part) => {
+    const parsed = parseInt(part, 10);
+    return Number.isNaN(parsed) ? 0 : parsed;
+  });
+  if (versionMajor > major) return true;
+  if (versionMajor < major) return false;
+  return versionMinor >= minor;
+}
+
 export type DestinationConfig = {
   address: string;
   public: string;
@@ -65,20 +79,6 @@ export function extractSigningPrivateKey(
 }
 
 type SessionType = "STREAM" | "DATAGRAM" | "RAW";
-const socketsToCleanUp: Set<Socket> = new Set();
-const cleanup = () => {
-  for (const socket of socketsToCleanUp) {
-    try {
-      socket.write("QUIT\n");
-    } catch {} // ignore errors, we're exiting anyway
-  }
-  setTimeout(() => {
-    process.exit();
-  });
-};
-process.on("SIGQUIT", cleanup); // Keyboard quit
-process.on("SIGTERM", cleanup); // `kill` command
-process.on("exit", cleanup);
 
 const cachedLookups = new QuickLRU<string, string>({
   maxSize: 1000,
@@ -86,133 +86,221 @@ const cachedLookups = new QuickLRU<string, string>({
 
 abstract class BaseSamSocket extends EventEmitter {
   protected hasStream = false;
-  protected internalEmitter: EventEmitter;
   public socket: Socket;
   protected helloCompleted: Promise<void>;
   protected isHelloCompleted: boolean = false;
+  protected negotiatedVersion: string | undefined;
   protected host: string;
   protected port: number;
   static type: string;
+  private resolveHello?: () => void;
+  private rejectHello?: (error: Error) => void;
+  private readBuffer: Buffer = Buffer.alloc(0);
 
   constructor(
     { host, port }: { host: string; port: number } = {
       host: "localhost",
-      port: 7654,
+      port: 7656,
     },
   ) {
     super();
     this.host = host;
     this.port = port;
-    this.internalEmitter = new EventEmitter();
     this.hasStream = false;
     this.socket = new Socket();
-    socketsToCleanUp.add(this.socket);
+    this.helloCompleted = new Promise<void>((resolve, reject) => {
+      this.resolveHello = resolve;
+      this.rejectHello = reject;
+    });
+    // Avoid unhandled rejection when nobody is awaiting the handshake yet.
+    void this.helloCompleted.catch(() => {});
     this.socket.on("data", (data) => {
       if (this.hasStream) {
         this.emit("data", data);
         return;
       }
-      return this.parseReply(data);
+      this.processIncoming(data);
     });
     this.socket.on("error", (err) => {
-      this.emit("error", err);
+      this.failHello(err);
+      if (this.listenerCount("error") > 0) {
+        this.emit("error", err);
+      }
+    });
+    this.socket.on("close", () => {
+      this.failHello(
+        new Error("SAM connection closed before handshake completed"),
+      );
+      this.emit("close");
     });
     this.socket.connect({
       port,
       host,
     });
-    this.helloCompleted = new Promise((resolve, reject) => {
-      this.isHelloCompleted = true;
-      this.internalEmitter.once("hello", () => {
-        resolve();
-      });
-      this.socket.once("connect", () => {
-        this.sendHello();
-      });
+    this.socket.once("connect", () => {
+      this.sendHello();
     });
   }
 
+  private failHello(error: Error) {
+    if (this.isHelloCompleted) return;
+    this.isHelloCompleted = true;
+    this.rejectHello?.(error);
+  }
+
+  private completeHello() {
+    if (this.isHelloCompleted) return;
+    this.isHelloCompleted = true;
+    this.resolveHello?.();
+  }
+
+  protected emitError(error: Error) {
+    if (this.listenerCount("error") > 0) {
+      this.emit("error", error);
+    }
+  }
+
   private sendHello() {
-    this.socket.write(Buffer.from("HELLO VERSION MIN=3.0 MAX=3.3\n"));
+    this.socket.write(Buffer.from("HELLO VERSION MIN=3.1 MAX=3.3\n"));
   }
 
   public async performNameLookup(name: string): Promise<string> {
-    return new Promise(async (resolve, reject) => {
-      if (name.length > 387) {
-        return resolve(name);
-      }
-      await this.helloCompleted;
-      if (cachedLookups.has(name)) {
-        return resolve(cachedLookups.get(name)!);
-      }
-      this.once("nameLookupResult", (result: string) => {
+    if (name.length > 387) {
+      return name;
+    }
+    await this.helloCompleted;
+    if (cachedLookups.has(name)) {
+      return cachedLookups.get(name)!;
+    }
+    return new Promise((resolve, reject) => {
+      const cleanup = () => {
+        this.off("nameLookupResult", onResult);
+        this.off("error", onError);
+      };
+      const onResult = (result: string) => {
+        cleanup();
         if (result.length % 4 !== 0) {
           result = addBase64Padding(result);
         }
         cachedLookups.set(name, result);
         resolve(result);
-      });
-      this.once("error", (err) => {
+      };
+      const onError = (err: Error) => {
+        cleanup();
         reject(err);
-      });
+      };
+      this.once("nameLookupResult", onResult);
+      this.once("error", onError);
       this.socket.write(`NAMING LOOKUP NAME=${name}\n`);
     });
   }
 
-  protected parseReply(message: Buffer) {
-    const messages = message.toString().trim().split("\n");
-    for (const message of messages) {
-      const msg = parseMessage(message);
-      if (msg.type === SamReplies.REPLY_HELLO) {
-        if (msg.args.RESULT === "OK") {
-          this.internalEmitter.emit("hello");
-        } else {
-          this.emit("error", new Error(msg.args.MESSAGE));
-        }
-      } else if (msg.type === SamReplies.REPLY_STREAM) {
-        if (msg.args.RESULT === "OK") {
-          this.hasStream = true;
-          this.emit("stream");
-        } else {
-          this.emit(
-            "error",
-            new Error(`${SamReplies.REPLY_STREAM}: ${msg.args.RESULT}`),
-          );
-          // this.destroy();
-        }
-      } else if (msg.type === SamReplies.REPLY_SESSION) {
-        if (msg.args.RESULT === "OK") {
-          this.emit("session");
-        } else {
-          console.error("SESSION ERROR:", msg);
-        }
-      } else if (msg.type === SamReplies.REPLY_NAMING) {
-        if (msg.args.RESULT === "OK") {
-          this.emit("nameLookupResult", msg.args.VALUE);
-        } else {
-          this.emit("error", new Error(msg.args.MESSAGE));
-        }
-      } else if (msg.type === SamReplies.REPLY_QUIT) {
-        if (msg.args.RESULT === "OK") {
-          this.socket.destroy();
-        }
-      } else if (msg.type === SamReplies.PING) {
-        // Handle PING messages if needed
-        this.socket.write(
-          `PONG${msg.args.REMAINDER ? ` ${msg.args.REMAINDER}` : ""}\n`,
-        );
-      } else {
-        console.log("raw message", message);
-        console.error("UNHANDLED SAM MESSAGE:", msg);
+  private processIncoming(data: Buffer) {
+    this.readBuffer =
+      this.readBuffer.length > 0
+        ? Buffer.concat([this.readBuffer, data])
+        : Buffer.from(data);
+    while (true) {
+      const newlineIndex = this.readBuffer.indexOf(0x0a);
+      if (newlineIndex === -1) {
+        return;
       }
+      const line = this.readBuffer
+        .subarray(0, newlineIndex)
+        .toString("utf8")
+        .replace(/\r$/, "");
+      this.readBuffer = this.readBuffer.subarray(newlineIndex + 1);
+      if (line.length > 0) {
+        this.handleLine(line);
+      }
+      if (this.hasStream) {
+        const remainder = this.readBuffer;
+        this.readBuffer = Buffer.alloc(0);
+        if (remainder.length > 0) {
+          // Give callers a chance to attach their "data" listener after the
+          // stream/connection event before delivering leftover bytes.
+          setImmediate(() => {
+            if (this.hasStream) {
+              this.emit("data", remainder);
+            }
+          });
+        }
+        return;
+      }
+    }
+  }
+
+  protected handleLine(line: string) {
+    const msg = parseMessage(line);
+    if (msg.type === SamReplies.REPLY_HELLO) {
+      if (msg.args.RESULT === "OK") {
+        this.negotiatedVersion = (msg.args as { VERSION?: string }).VERSION;
+        this.completeHello();
+      } else {
+        this.failHello(
+          new Error(
+            `SAM HELLO failed: ${msg.args.RESULT}${
+              msg.args.MESSAGE ? ` (${msg.args.MESSAGE})` : ""
+            }`,
+          ),
+        );
+        this.emitError(
+          new Error(
+            `SAM HELLO failed: ${msg.args.RESULT}${
+              msg.args.MESSAGE ? ` (${msg.args.MESSAGE})` : ""
+            }`,
+          ),
+        );
+      }
+    } else if (msg.type === SamReplies.REPLY_STREAM) {
+      if (msg.args.RESULT === "OK") {
+        this.hasStream = true;
+        this.emit("stream");
+      } else {
+        this.emitError(
+          new Error(`${SamReplies.REPLY_STREAM}: ${msg.args.RESULT}`),
+        );
+      }
+    } else if (msg.type === SamReplies.REPLY_SESSION) {
+      if (msg.args.RESULT === "OK") {
+        this.emit("session");
+      } else {
+        const message =
+          "MESSAGE" in msg.args && msg.args.MESSAGE
+            ? `: ${msg.args.MESSAGE}`
+            : "";
+        this.emit(
+          "sessionError",
+          new Error(`SESSION ERROR: ${msg.args.RESULT}${message}`),
+        );
+      }
+    } else if (msg.type === SamReplies.REPLY_NAMING) {
+      if (msg.args.RESULT === "OK") {
+        this.emit("nameLookupResult", msg.args.VALUE);
+      } else {
+        const message = msg.args.MESSAGE ?? msg.args.RESULT;
+        this.emitError(new Error(message));
+      }
+    } else if (msg.type === SamReplies.REPLY_QUIT) {
+      if (msg.args.RESULT === "OK") {
+        this.socket.destroy();
+      }
+    } else if (msg.type === SamReplies.PING) {
+      // Handle PING messages if needed
+      this.socket.write(
+        `PONG${msg.args.REMAINDER ? ` ${msg.args.REMAINDER}` : ""}\n`,
+      );
+    } else {
+      console.error("UNHANDLED SAM MESSAGE:", msg);
     }
   }
 
   // I dunno if we actually want to do this...
   destroy() {
-    this.socket.write("QUIT\n");
-    socketsToCleanUp.delete(this.socket);
-    return this.socket.destroy();
+    if (!this.socket.destroyed) {
+      this.socket.end("QUIT\n");
+    }
+    return this.socket;
   }
 }
 
@@ -244,15 +332,39 @@ class ControlSocket extends BaseSamSocket {
   private async primarySessionCreated() {
     await this.helloCompleted;
     if (this.primarySessionCreatedProm) return this.primarySessionCreatedProm;
+    if (
+      this.negotiatedVersion &&
+      !isVersionAtLeast(this.negotiatedVersion, 3, 3)
+    ) {
+      throw new Error(
+        `SAM bridge version ${this.negotiatedVersion} does not support PRIMARY/MASTER sessions`,
+      );
+    }
     this.primarySessionCreatedProm = new Promise((resolve, reject) => {
-      this.once("session", () => {
+      const cleanup = () => {
+        this.off("session", onSession);
+        this.off("sessionError", onSessionError);
+        this.off("error", onError);
+      };
+      const onSession = () => {
+        cleanup();
         resolve();
-      });
-      this.once("error", (err) => {
+      };
+      const onSessionError = (err: Error) => {
+        cleanup();
         reject(err);
-      });
+      };
+      const onError = (err: Error) => {
+        cleanup();
+        reject(err);
+      };
+      this.once("session", onSession);
+      this.once("sessionError", onSessionError);
+      this.once("error", onError);
+      // MASTER is understood by both Java I2P and i2pd (PRIMARY is not
+      // supported by i2pd as of 2.56).
       this.socket.write(
-        `SESSION CREATE STYLE=PRIMARY ID=${this.sessionId} DESTINATION=${this.privateKey} i2cp.leaseSetEncType=4,0\n`,
+        `SESSION CREATE STYLE=MASTER ID=${this.sessionId} DESTINATION=${this.privateKey} i2cp.leaseSetEncType=4,0\n`,
       );
     });
     return this.primarySessionCreatedProm;
@@ -273,8 +385,13 @@ class ControlSocket extends BaseSamSocket {
     await this.primarySessionCreated();
     return new Promise((resolve, reject) => {
       const listenUdpPort = Math.floor(Math.random() * 10000 + 40000);
-      this.once("session", () => {
-        console.log("session complete", id);
+      const cleanup = () => {
+        this.off("session", onSession);
+        this.off("sessionError", onSessionError);
+        this.off("error", onError);
+      };
+      const onSession = () => {
+        cleanup();
         const opts = {
           host: this.host,
           port: style === "STREAM" ? this.port : this.primarySession.udpPort,
@@ -303,21 +420,36 @@ class ControlSocket extends BaseSamSocket {
             resolve(new StreamSession({ ...opts, fromPort }));
             break;
         }
-      });
-      this.once("error", () => {
-        reject(new Error("Error creating session"));
-      });
-      const sessionMessage = `SESSION ADD STYLE=${style} ID=${id} ${fromPort ? `FROM_PORT=${fromPort}` : ""}${toPort ? ` TO_PORT=${toPort}` : ""}${fromPort ? ` LISTEN_PORT=${fromPort}` : ""}${style !== "STREAM" ? ` PORT=${listenUdpPort}` : ""}\n`;
-      console.log("adding session:", id);
+      };
+      const onSessionError = (err: Error) => {
+        cleanup();
+        reject(err);
+      };
+      const onError = (err: Error) => {
+        cleanup();
+        reject(err);
+      };
+      this.once("session", onSession);
+      this.once("sessionError", onSessionError);
+      this.once("error", onError);
+      const sessionArgs = ["SESSION ADD", `STYLE=${style}`, `ID=${id}`];
+      if (fromPort) sessionArgs.push(`FROM_PORT=${fromPort}`);
+      if (toPort) sessionArgs.push(`TO_PORT=${toPort}`);
+      if (fromPort) sessionArgs.push(`LISTEN_PORT=${fromPort}`);
+      if (style !== "STREAM") sessionArgs.push(`PORT=${listenUdpPort}`);
+      const sessionMessage = `${sessionArgs.join(" ")}\n`;
       this.socket.write(sessionMessage);
     });
+  }
+
+  public close() {
+    this.destroy();
   }
 }
 
 export class StreamAcceptSocket extends BaseSamSocket {
   static type = "STREAM_ACCEPT";
   private destination: string = "";
-  private isAccepting = true;
   private expectingDestination = false;
   private fromPort: number;
   constructor({
@@ -333,73 +465,55 @@ export class StreamAcceptSocket extends BaseSamSocket {
   }) {
     super({ host, port });
     this.fromPort = fromPort || 0;
-    this.helloCompleted.then(() => {
-      this.socket.write(`STREAM ACCEPT ID=${sessionId}\n`);
-    });
+    this.helloCompleted
+      .then(() => {
+        this.socket.write(`STREAM ACCEPT ID=${sessionId}\n`);
+      })
+      .catch(() => {});
   }
 
-  protected parseReply(data: Buffer) {
-    if (this.expectingDestination) {
-      const message = data.toString().trim();
-      // The destination line is like "base64dest FROM_PORT=0 TO_PORT=0"
-      const parts = message.split(" ");
-      const args: Record<string, string> = {};
-      for (let i = 1; i < parts.length; i++) {
-        const [key, value] = parts[i].split("=");
-        args[key] = value;
-      }
-      const toPort = parseInt(args.TO_PORT, 10);
-      if (this.fromPort === 0 || toPort === this.fromPort) {
-        this.destination = parts[0];
-        this.expectingDestination = false;
-        this.hasStream = true;
-        this.emit("data", data);
-      } else {
-        // Not for this port, reset for next accept
-        this.expectingDestination = false;
-        // Perhaps emit error or just ignore
-      }
+  private handleDestinationLine(line: string) {
+    const parts = line.trim().split(/\s+/);
+    // The destination line is like "base64dest FROM_PORT=0 TO_PORT=0"
+    const args: Record<string, string> = {};
+    for (let i = 1; i < parts.length; i++) {
+      const eqIndex = parts[i].indexOf("=");
+      if (eqIndex === -1) continue;
+      args[parts[i].slice(0, eqIndex)] = parts[i].slice(eqIndex + 1);
+    }
+    const hasToPort = args.TO_PORT !== undefined;
+    const toPort = hasToPort
+      ? parseInt(args.TO_PORT, 10)
+      : this.fromPort || 0;
+    if (this.fromPort !== 0 && hasToPort && toPort !== this.fromPort) {
+      // Not for this port; close the pending accept socket so the accept loop
+      // can retry.
+      this.expectingDestination = false;
+      this.socket.destroy();
       return;
     }
-    const message = data.toString().trim();
-    const msg = parseMessage(message);
-    if (msg.type === SamReplies.REPLY_HELLO) {
-      if (msg.args.RESULT === "OK") {
-        this.internalEmitter.emit("hello");
-      } else {
-        this.emit("error", new Error(msg.args.MESSAGE));
+    this.destination = parts[0];
+    this.expectingDestination = false;
+    this.hasStream = true;
+    this.emit("stream");
+  }
+
+  protected handleLine(line: string) {
+    if (this.expectingDestination) {
+      if (line.startsWith("STREAM STATUS")) {
+        this.expectingDestination = false;
+        super.handleLine(line);
+        return;
       }
-    } else if (msg.type === SamReplies.REPLY_STREAM) {
-      if (msg.args.RESULT === "OK") {
-        if (this.isAccepting) {
-          this.emit("stream");
-          this.expectingDestination = true;
-          // Don't set hasStream yet, wait for destination
-        } else {
-          this.hasStream = true;
-          this.emit("stream");
-        }
-      } else {
-        this.emit(
-          "error",
-          new Error(`${SamReplies.REPLY_STREAM}: ${msg.args.RESULT}`),
-        );
-      }
-    } else if (msg.type === SamReplies.REPLY_SESSION) {
-      if (msg.args.RESULT === "OK") {
-        this.emit("session");
-      } else {
-        console.error("SESSION ERROR:", msg.args.RESULT);
-      }
-    } else if (msg.type === SamReplies.REPLY_NAMING) {
-      if (msg.args.RESULT === "OK") {
-        this.emit("nameLookupResult", msg.args.VALUE);
-      } else {
-        this.emit("error", new Error(msg.args.MESSAGE));
-      }
-    } else {
-      console.error("UNHANDLED SAM MESSAGE:", msg);
+      this.handleDestinationLine(line);
+      return;
     }
+    const msg = parseMessage(line);
+    if (msg.type === SamReplies.REPLY_STREAM && msg.args.RESULT === "OK") {
+      this.expectingDestination = true;
+      return;
+    }
+    super.handleLine(line);
   }
 
   getDestination(): string {
@@ -430,11 +544,13 @@ export class StreamSocket extends BaseSamSocket {
     sessionId: string;
   }) {
     super({ host, port });
-    this.helloCompleted.then(() => {
-      this.socket.write(
-        `STREAM CONNECT ID=${sessionId} DESTINATION=${destination} FROM_PORT=${fromPort} TO_PORT=${toPort}\n`,
-      );
-    });
+    this.helloCompleted
+      .then(() => {
+        this.socket.write(
+          `STREAM CONNECT ID=${sessionId} DESTINATION=${destination} FROM_PORT=${fromPort} TO_PORT=${toPort}\n`,
+        );
+      })
+      .catch(() => {});
   }
   async write(...args: Parameters<Socket["write"]>) {
     await this.helloCompleted;
@@ -452,6 +568,7 @@ export class StreamSession extends (EventEmitter as new () => TypedEmitter<Strea
   public id: string;
   private accepting: boolean = false;
   private fromPort: number;
+  private acceptingSockets = new Set<StreamAcceptSocket>();
 
   constructor({
     host,
@@ -479,6 +596,7 @@ export class StreamSession extends (EventEmitter as new () => TypedEmitter<Strea
     if (this.accepting) return;
     this.accepting = true;
     const acceptNext = () => {
+      if (!this.accepting) return;
       // Only one pending accept at a time
       const acceptSocket = new StreamAcceptSocket({
         host: this.host,
@@ -486,32 +604,43 @@ export class StreamSession extends (EventEmitter as new () => TypedEmitter<Strea
         sessionId: this.id,
         fromPort: this.fromPort,
       });
-      // STREAM ACCEPT is sent in the constructor after hello
-      let accepted = false;
+      this.acceptingSockets.add(acceptSocket);
+      let settled = false;
+      const retry = () => {
+        if (settled) return;
+        settled = true;
+        this.acceptingSockets.delete(acceptSocket);
+        try {
+          acceptSocket.destroy();
+        } catch {}
+        if (this.accepting) {
+          setTimeout(acceptNext, 1000);
+        }
+      };
       acceptSocket.once("stream", () => {
-        // STREAM STATUS OK received, now wait for destination line
-        acceptSocket.once("data", (data: Buffer) => {
-          if (!accepted) {
-            const dest = data.toString().trim();
-            accepted = true;
-            // Patch the StreamAcceptSocket with the correct destination
-            // @ts-ignore
-            acceptSocket.destination = dest;
-            // Now set hasStream to start forwarding data
-            // @ts-ignore
-            acceptSocket.hasStream = true;
-            this.emit("stream", acceptSocket);
-            // Accept the next connection
-            setImmediate(acceptNext);
-          }
-        });
+        if (settled) return;
+        settled = true;
+        this.acceptingSockets.delete(acceptSocket);
+        this.emit("stream", acceptSocket);
+        setImmediate(acceptNext);
       });
-      acceptSocket.socket.on("error", () => {
-        // Try again after a short delay
-        setTimeout(acceptNext, 1000);
+      acceptSocket.once("error", retry);
+      acceptSocket.once("close", () => {
+        if (!settled) retry();
       });
     };
     acceptNext();
+  }
+
+  public close() {
+    this.accepting = false;
+    for (const socket of this.acceptingSockets) {
+      try {
+        socket.destroy();
+      } catch {}
+    }
+    this.acceptingSockets.clear();
+    this.removeAllListeners();
   }
 
   public async createStream({
@@ -532,7 +661,7 @@ export class StreamSession extends (EventEmitter as new () => TypedEmitter<Strea
         destination,
         sessionId: this.id,
       });
-      socket.once("error", (err: any) => {
+      socket.once("error", (err: Error) => {
         reject(err);
       });
       socket.once("stream", () => {
@@ -543,40 +672,68 @@ export class StreamSession extends (EventEmitter as new () => TypedEmitter<Strea
 }
 
 class DatagramServer {
-  constructor(port: number, subsession: Subsession, expectedToPort?: number) {
+  private server: dgram.Socket;
+  constructor(
+    port: number,
+    subsession: Subsession,
+    kind: "REPLIABLE" | "RAW",
+    expectedToPort?: number,
+  ) {
     const server = dgram.createSocket("udp4");
+    this.server = server;
     server.on("error", (err) => {
       console.error(`Server error:\n${err.stack}`);
       server.close();
     });
 
-    server.on("message", (msg, rinfo) => {
-      if (msg.includes("FROM_PORT=")) {
-        const firstLineBreak = msg.indexOf("\n");
-        const header = msg.subarray(0, firstLineBreak).toString();
-        const [destination, ...rest] = header.split(" ");
-        const args: Record<string, string> = {};
-        for (let i = 0; i < rest.length; i++) {
-          const [key, value] = rest[i].split("=");
-          args[key] = value;
-        }
-        const payload = msg.subarray(firstLineBreak + 1);
-        const toPort = parseInt(args.TO_PORT, 10);
-        if (expectedToPort === undefined || toPort === expectedToPort) {
-          // Emit both for backward compatibility
-          (subsession as RepliableDatagramSession).emit("repliableDatagram", {
-            destination: destination,
-            fromPort: parseInt(args.FROM_PORT, 10),
-            toPort,
-            payload,
-          });
-        }
-      } else {
+    server.on("message", (msg) => {
+      if (kind === "RAW") {
         (subsession as RawDatagramSession).emit("rawDatagram", msg);
+        return;
+      }
+      const firstLineBreak = msg.indexOf(0x0a);
+      if (firstLineBreak === -1) {
+        return;
+      }
+      const header = msg
+        .subarray(0, firstLineBreak)
+        .toString("utf8")
+        .replace(/\r$/, "");
+      const [destination, ...rest] = header.trim().split(/\s+/);
+      const args: Record<string, string> = {};
+      for (const token of rest) {
+        const eqIndex = token.indexOf("=");
+        if (eqIndex === -1) continue;
+        args[token.slice(0, eqIndex)] = token.slice(eqIndex + 1);
+      }
+      const payload = msg.subarray(firstLineBreak + 1);
+      const hasToPort = args.TO_PORT !== undefined;
+      const toPort = hasToPort
+        ? parseInt(args.TO_PORT, 10)
+        : (expectedToPort ?? 0);
+      const fromPort =
+        args.FROM_PORT !== undefined ? parseInt(args.FROM_PORT, 10) : 0;
+      if (
+        expectedToPort === undefined ||
+        !hasToPort ||
+        toPort === expectedToPort
+      ) {
+        (subsession as RepliableDatagramSession).emit("repliableDatagram", {
+          destination,
+          fromPort,
+          toPort,
+          payload,
+        });
       }
     });
 
     server.bind(port); // The port number to listen on
+  }
+
+  public close() {
+    try {
+      this.server.close();
+    } catch {}
   }
 }
 export type RawDatagramEvent = Buffer;
@@ -588,6 +745,7 @@ export class RawDatagramSession extends (EventEmitter as new () => TypedEmitter<
   private socket: dgram.Socket;
   private host: string;
   private port: number;
+  private datagramServer: DatagramServer;
   constructor({
     host,
     port,
@@ -604,9 +762,20 @@ export class RawDatagramSession extends (EventEmitter as new () => TypedEmitter<
     super();
     this.id = id;
     this.socket = dgram.createSocket("udp4");
+    this.socket.on("error", (err) => {
+      console.error("SAM UDP socket error:", err);
+    });
     this.port = port;
     this.host = host;
-    new DatagramServer(listenUdpPort, this, undefined);
+    this.datagramServer = new DatagramServer(listenUdpPort, this, "RAW");
+  }
+
+  public close() {
+    this.datagramServer.close();
+    try {
+      this.socket.close();
+    } catch {}
+    this.removeAllListeners();
   }
   sendRawDatagram(
     destination: string,
@@ -630,11 +799,6 @@ export class RawDatagramSession extends (EventEmitter as new () => TypedEmitter<
   }
 }
 
-process.on("uncaughtException", (err) => {
-  console.error("🔥 Uncaught exception:", err);
-  console.error(err.stack);
-});
-
 export type RepliableDatagramEvent = {
   destination: string;
   fromPort: number;
@@ -650,6 +814,7 @@ export class RepliableDatagramSession extends (EventEmitter as new () => TypedEm
   private host: string;
   private port: number;
   private fromPort: number;
+  private datagramServer: DatagramServer;
   constructor({
     host,
     port,
@@ -667,9 +832,25 @@ export class RepliableDatagramSession extends (EventEmitter as new () => TypedEm
     this.id = id;
     this.fromPort = fromPort || 0;
     this.socket = dgram.createSocket("udp4");
+    this.socket.on("error", (err) => {
+      console.error("SAM UDP socket error:", err);
+    });
     this.port = port;
     this.host = host;
-    new DatagramServer(listenUdpPort, this, this.fromPort);
+    this.datagramServer = new DatagramServer(
+      listenUdpPort,
+      this,
+      "REPLIABLE",
+      this.fromPort || undefined,
+    );
+  }
+
+  public close() {
+    this.datagramServer.close();
+    try {
+      this.socket.close();
+    } catch {}
+    this.removeAllListeners();
   }
 
   public async sendRepliableDatagram(
@@ -757,6 +938,14 @@ export class PrimarySession {
       return name;
     }
     return this.controlSocket.performNameLookup(name);
+  }
+
+  public close() {
+    for (const subsession of this.subsessionMap.values()) {
+      subsession.close();
+    }
+    this.subsessionMap.clear();
+    this.controlSocket.close();
   }
 }
 /**
