@@ -252,6 +252,73 @@ describe("SAM client with fake server", () => {
     });
   });
 
+  describe("subsession lifecycle and session config", () => {
+    it("uses recommended encryption and tunnel defaults in SESSION CREATE", async () => {
+      const sam = await startServer();
+      const primary = makePrimary(sam);
+      await withTimeout(primary.getOrCreateSubsession("app", "STREAM"));
+
+      const createCommand = await sam.waitForCommand(
+        (cmd) => cmd.name === "SESSION CREATE",
+      );
+      expect(createCommand.args["i2cp.leaseSetEncType"]).toBe("4");
+      expect(createCommand.args["inbound.quantity"]).toBe("2");
+      expect(createCommand.args["outbound.quantity"]).toBe("2");
+    });
+
+    it("keys subsessions by application, style, and listen port", async () => {
+      const sam = await startServer();
+      const primary = makePrimary(sam);
+
+      const port13 = await withTimeout(
+        primary.getOrCreateSubsession("app", "DATAGRAM", 13),
+      );
+      const port14 = await withTimeout(
+        primary.getOrCreateSubsession("app", "DATAGRAM", 14),
+      );
+      expect(port13).not.toBe(port14);
+
+      const addCommands = sam.commands.filter(
+        (cmd) => cmd.name === "SESSION ADD" && cmd.args.STYLE === "DATAGRAM",
+      );
+      expect(addCommands).toHaveLength(2);
+      expect(addCommands.map((cmd) => cmd.args.LISTEN_PORT).sort()).toEqual([
+        "13",
+        "14",
+      ]);
+      expect(new Set(addCommands.map((cmd) => cmd.args.ID)).size).toBe(2);
+    });
+
+    it("deduplicates concurrent requests for the same subsession", async () => {
+      const sam = await startServer();
+      const primary = makePrimary(sam);
+
+      const [a, b] = await withTimeout(
+        Promise.all([
+          primary.getOrCreateSubsession("same", "STREAM"),
+          primary.getOrCreateSubsession("same", "STREAM"),
+        ]),
+      );
+      expect(a).toBe(b);
+      const addCommands = sam.commands.filter(
+        (cmd) => cmd.name === "SESSION ADD" && cmd.args.STYLE === "STREAM",
+      );
+      expect(addCommands).toHaveLength(1);
+    });
+
+    it("rejects subsession names containing whitespace before sending commands", async () => {
+      const sam = await startServer();
+      const primary = makePrimary(sam);
+
+      await expect(
+        withTimeout(primary.getOrCreateSubsession("bad name", "STREAM")),
+      ).rejects.toThrow(/whitespace|invalid/i);
+      expect(
+        sam.commands.some((cmd) => cmd.name === "SESSION ADD"),
+      ).toBe(false);
+    });
+  });
+
   describe("generateDestination", () => {
     const makeDestinationReply = () => {
       const { destination, privateSigningKey } = generateLocalDestination(

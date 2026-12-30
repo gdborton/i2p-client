@@ -1,4 +1,5 @@
 import EventEmitter from "node:events";
+import { randomBytes } from "node:crypto";
 import { Socket } from "node:net";
 import dgram from "node:dgram";
 
@@ -426,6 +427,8 @@ class ControlSocket extends BaseSamSocket {
   private privateKey: string;
   private sessionId: number;
   private primarySession: PrimarySession;
+  private sessionOptions: Record<string, string>;
+  private commandQueue: Promise<void> = Promise.resolve();
   static type = "CONTROL";
   constructor({
     host,
@@ -433,17 +436,29 @@ class ControlSocket extends BaseSamSocket {
     sessionId,
     privateKey,
     primarySession,
+    sessionOptions = {},
   }: {
     host: string;
     port: number;
     sessionId: number;
     privateKey: string;
     primarySession: PrimarySession;
+    sessionOptions?: Record<string, string>;
   }) {
     super({ host, port });
     this.sessionId = sessionId;
     this.privateKey = privateKey;
     this.primarySession = primarySession;
+    this.sessionOptions = sessionOptions;
+  }
+
+  private enqueue<T>(operation: () => Promise<T>): Promise<T> {
+    const result = this.commandQueue.then(operation, operation);
+    this.commandQueue = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    return result;
   }
 
   private async primarySessionCreated() {
@@ -480,14 +495,32 @@ class ControlSocket extends BaseSamSocket {
       this.once("error", onError);
       // MASTER is understood by both Java I2P and i2pd (PRIMARY is not
       // supported by i2pd as of 2.56).
+      const sessionOptions: Record<string, string> = {
+        "i2cp.leaseSetEncType": "4",
+        "inbound.quantity": "2",
+        "outbound.quantity": "2",
+        ...this.sessionOptions,
+      };
+      const optionArgs = Object.entries(sessionOptions).map(([key, value]) => {
+        const safeValue = /[\s"\\]/.test(value)
+          ? `"${value.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`
+          : value;
+        return `${key}=${safeValue}`;
+      });
       this.socket.write(
-        `SESSION CREATE STYLE=MASTER ID=${this.sessionId} DESTINATION=${this.privateKey} i2cp.leaseSetEncType=4,0\n`,
+        [
+          "SESSION CREATE",
+          "STYLE=MASTER",
+          `ID=${this.sessionId}`,
+          `DESTINATION=${this.privateKey}`,
+          ...optionArgs,
+        ].join(" ") + "\n",
       );
     });
     return this.primarySessionCreatedProm;
   }
 
-  public async addSession(opts: {
+  public addSession(opts: {
     style: SessionType;
     /**
      * The ID of the session.
@@ -496,66 +529,68 @@ class ControlSocket extends BaseSamSocket {
     fromPort?: number;
     toPort?: number;
   }): Promise<Subsession> {
-    const { style, id, fromPort, toPort } = opts;
-    // I haven't been able to get any responses on port14, so let's listen for everything on 13
-    // const fromPort = fPort === 13 ? 0 : fPort;
-    await this.primarySessionCreated();
-    return new Promise((resolve, reject) => {
-      const listenUdpPort = Math.floor(Math.random() * 10000 + 40000);
-      const cleanup = () => {
-        this.off("session", onSession);
-        this.off("sessionError", onSessionError);
-        this.off("error", onError);
-      };
-      const onSession = () => {
-        cleanup();
-        const opts = {
-          host: this.host,
-          port: style === "STREAM" ? this.port : this.primarySession.udpPort,
-          id,
+    return this.enqueue(async () => {
+      const { style, id, fromPort, toPort } = opts;
+      // I haven't been able to get any responses on port14, so let's listen for everything on 13
+      // const fromPort = fPort === 13 ? 0 : fPort;
+      await this.primarySessionCreated();
+      return new Promise<Subsession>((resolve, reject) => {
+        const listenUdpPort = Math.floor(Math.random() * 10000 + 40000);
+        const cleanup = () => {
+          this.off("session", onSession);
+          this.off("sessionError", onSessionError);
+          this.off("error", onError);
         };
-        switch (style) {
-          case "DATAGRAM":
-            resolve(
-              new RepliableDatagramSession({
-                ...opts,
-                listenUdpPort,
-                fromPort,
-              }),
-            );
-            break;
-          case "RAW":
-            resolve(
-              new RawDatagramSession({
-                ...opts,
-                listenUdpPort,
-                fromPort,
-              }),
-            );
-            break;
-          case "STREAM":
-            resolve(new StreamSession({ ...opts, fromPort }));
-            break;
-        }
-      };
-      const onSessionError = (err: Error) => {
-        cleanup();
-        reject(err);
-      };
-      const onError = (err: Error) => {
-        cleanup();
-        reject(err);
-      };
-      this.once("session", onSession);
-      this.once("sessionError", onSessionError);
-      this.once("error", onError);
-      const sessionArgs = ["SESSION ADD", `STYLE=${style}`, `ID=${id}`];
-      if (fromPort) sessionArgs.push(`FROM_PORT=${fromPort}`);
-      if (toPort) sessionArgs.push(`TO_PORT=${toPort}`);
-      if (fromPort) sessionArgs.push(`LISTEN_PORT=${fromPort}`);
-      if (style !== "STREAM") sessionArgs.push(`PORT=${listenUdpPort}`);
-      const sessionMessage = `${sessionArgs.join(" ")}\n`;
-      this.socket.write(sessionMessage);
+        const onSession = () => {
+          cleanup();
+          const opts = {
+            host: this.host,
+            port: style === "STREAM" ? this.port : this.primarySession.udpPort,
+            id,
+          };
+          switch (style) {
+            case "DATAGRAM":
+              resolve(
+                new RepliableDatagramSession({
+                  ...opts,
+                  listenUdpPort,
+                  fromPort,
+                }),
+              );
+              break;
+            case "RAW":
+              resolve(
+                new RawDatagramSession({
+                  ...opts,
+                  listenUdpPort,
+                  fromPort,
+                }),
+              );
+              break;
+            case "STREAM":
+              resolve(new StreamSession({ ...opts, fromPort }));
+              break;
+          }
+        };
+        const onSessionError = (err: Error) => {
+          cleanup();
+          reject(err);
+        };
+        const onError = (err: Error) => {
+          cleanup();
+          reject(err);
+        };
+        this.once("session", onSession);
+        this.once("sessionError", onSessionError);
+        this.once("error", onError);
+        const sessionArgs = ["SESSION ADD", `STYLE=${style}`, `ID=${id}`];
+        if (fromPort) sessionArgs.push(`FROM_PORT=${fromPort}`);
+        if (toPort) sessionArgs.push(`TO_PORT=${toPort}`);
+        if (fromPort) sessionArgs.push(`LISTEN_PORT=${fromPort}`);
+        if (style !== "STREAM") sessionArgs.push(`PORT=${listenUdpPort}`);
+        const sessionMessage = `${sessionArgs.join(" ")}\n`;
+        this.socket.write(sessionMessage);
+      });
     });
   }
 
@@ -992,9 +1027,11 @@ const SessionMap = {
 type Subsession = StreamSession | RepliableDatagramSession | RawDatagramSession;
 
 export class PrimarySession {
-  private subsessionMap = new Map<string, Subsession>();
+  private subsessionMap = new Map<string, Promise<Subsession>>();
+  private subsessions = new Set<Subsession>();
   private controlSocket: ControlSocket;
   private sessionId: number;
+  private closed = false;
   public udpPort: number;
 
   constructor({
@@ -1003,14 +1040,16 @@ export class PrimarySession {
     udpPort,
     publicKey,
     privateKey,
+    options,
   }: {
     host: string;
     tcpPort: number;
     udpPort: number;
     publicKey: string;
     privateKey: string;
+    options?: Record<string, string>;
   }) {
-    this.sessionId = Math.floor(Math.random() * 1000000);
+    this.sessionId = randomBytes(4).readUInt32BE(0);
     this.udpPort = udpPort;
     this.controlSocket = new ControlSocket({
       host,
@@ -1018,6 +1057,7 @@ export class PrimarySession {
       sessionId: this.sessionId,
       privateKey,
       primarySession: this,
+      sessionOptions: options,
     });
   }
 
@@ -1026,17 +1066,46 @@ export class PrimarySession {
     type: T,
     fromPort?: number,
   ): Promise<InstanceType<(typeof SessionMap)[T]>> {
-    const key = `${applicationName}-${type}-${this.sessionId}`;
-    let subsession = this.subsessionMap.get(key);
-    if (!subsession) {
-      subsession = await this.controlSocket.addSession({
-        style: type as SessionType,
-        id: `${applicationName}-${type}-${this.sessionId}`,
-        fromPort,
-      });
-      this.subsessionMap.set(key, subsession);
+    if (
+      typeof applicationName !== "string" ||
+      applicationName.length === 0 ||
+      /[\s"\\]/.test(applicationName)
+    ) {
+      throw new Error(
+        "Invalid subsession application name: must not be empty or contain whitespace or quotes",
+      );
     }
-    return subsession as InstanceType<(typeof SessionMap)[T]>;
+    if (this.closed) {
+      throw new Error("PrimarySession is closed");
+    }
+    const portKey = fromPort ?? 0;
+    const id =
+      portKey === 0
+        ? `${applicationName}-${type}-${this.sessionId}`
+        : `${applicationName}-${type}-${this.sessionId}-${portKey}`;
+    let subsessionPromise = this.subsessionMap.get(id);
+    if (!subsessionPromise) {
+      subsessionPromise = this.controlSocket
+        .addSession({
+          style: type as SessionType,
+          id,
+          fromPort,
+        })
+        .then((subsession) => {
+          if (this.closed) {
+            subsession.close();
+            throw new Error("PrimarySession is closed");
+          }
+          this.subsessions.add(subsession);
+          return subsession;
+        })
+        .catch((error) => {
+          this.subsessionMap.delete(id);
+          throw error;
+        });
+      this.subsessionMap.set(id, subsessionPromise);
+    }
+    return subsessionPromise as Promise<InstanceType<(typeof SessionMap)[T]>>;
   }
 
   public async nameLookup(name: string, timeoutMs?: number): Promise<string> {
@@ -1044,8 +1113,17 @@ export class PrimarySession {
   }
 
   public close() {
-    for (const subsession of this.subsessionMap.values()) {
+    if (this.closed) return;
+    this.closed = true;
+    for (const subsession of this.subsessions) {
       subsession.close();
+    }
+    this.subsessions.clear();
+    for (const pending of this.subsessionMap.values()) {
+      void pending.then(
+        (subsession) => subsession.close(),
+        () => {},
+      );
     }
     this.subsessionMap.clear();
     this.controlSocket.close();
