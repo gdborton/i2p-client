@@ -540,15 +540,34 @@ class ControlSocket extends BaseSamSocket {
       // I haven't been able to get any responses on port14, so let's listen for everything on 13
       // const fromPort = fPort === 13 ? 0 : fPort;
       await this.primarySessionCreated();
+      let forwardSocket: BoundUdpSocket | undefined;
+      if (style !== "STREAM") {
+        forwardSocket = await bindUdpForwardSocket();
+      }
+      const listenUdpPort = forwardSocket ? forwardSocket.port : 0;
       return new Promise<Subsession>((resolve, reject) => {
-        const listenUdpPort = Math.floor(Math.random() * 10000 + 40000);
+        const cleanupSocket = () => {
+          if (!forwardSocket) return;
+          forwardSocket.detachPendingListener();
+          try {
+            forwardSocket.socket.close();
+          } catch {}
+          forwardSocket = undefined;
+        };
         const cleanup = () => {
           this.off("session", onSession);
           this.off("sessionError", onSessionError);
           this.off("error", onError);
         };
+        const fail = (err: Error) => {
+          cleanup();
+          cleanupSocket();
+          reject(err);
+        };
         const onSession = () => {
           cleanup();
+          const bound = forwardSocket;
+          forwardSocket = undefined;
           const opts = {
             host: this.host,
             port: style === "STREAM" ? this.port : this.primarySession.udpPort,
@@ -561,6 +580,7 @@ class ControlSocket extends BaseSamSocket {
                   ...opts,
                   listenUdpPort,
                   fromPort,
+                  forwardSocket: bound,
                 }),
               );
               break;
@@ -570,6 +590,7 @@ class ControlSocket extends BaseSamSocket {
                   ...opts,
                   listenUdpPort,
                   fromPort,
+                  forwardSocket: bound,
                 }),
               );
               break;
@@ -579,12 +600,10 @@ class ControlSocket extends BaseSamSocket {
           }
         };
         const onSessionError = (err: Error) => {
-          cleanup();
-          reject(err);
+          fail(err);
         };
         const onError = (err: Error) => {
-          cleanup();
-          reject(err);
+          fail(err);
         };
         this.once("session", onSession);
         this.once("sessionError", onSessionError);
@@ -838,22 +857,72 @@ export class StreamSession extends (EventEmitter as new () => TypedEmitter<Strea
   }
 }
 
+export type BoundUdpSocket = {
+  socket: dgram.Socket;
+  port: number;
+  pendingMessages: Buffer[];
+  detachPendingListener: () => void;
+};
+
+async function bindUdpForwardSocket(): Promise<BoundUdpSocket> {
+  const socket = dgram.createSocket("udp4");
+  // Keep an error handler attached so bind/session-transition errors cannot
+  // become uncaught EventEmitter errors.
+  socket.on("error", () => {});
+  await new Promise<void>((resolve, reject) => {
+    const onError = (err: Error) => {
+      socket.off("listening", onListening);
+      reject(err);
+    };
+    const onListening = () => {
+      socket.off("error", onError);
+      resolve();
+    };
+    socket.once("error", onError);
+    socket.once("listening", onListening);
+    socket.bind(0, "0.0.0.0");
+  });
+  const address = socket.address();
+  if (typeof address === "string") {
+    socket.close();
+    throw new Error("Failed to determine UDP forwarding port");
+  }
+  const pendingMessages: Buffer[] = [];
+  const onPending = (message: Buffer) => {
+    pendingMessages.push(Buffer.from(message));
+  };
+  socket.on("message", onPending);
+  return {
+    socket,
+    port: address.port,
+    pendingMessages,
+    detachPendingListener: () => socket.off("message", onPending),
+  };
+}
+
 class DatagramServer {
   private server: dgram.Socket;
+  private closed = false;
   constructor(
     port: number,
     subsession: Subsession,
     kind: "REPLIABLE" | "RAW",
     expectedToPort?: number,
+    boundSocket?: BoundUdpSocket,
   ) {
-    const server = dgram.createSocket("udp4");
+    const server = boundSocket ? boundSocket.socket : dgram.createSocket("udp4");
     this.server = server;
+    if (boundSocket) {
+      server.removeAllListeners("error");
+    }
     server.on("error", (err) => {
       console.error(`Server error:\n${err.stack}`);
       server.close();
     });
 
-    server.on("message", (msg) => {
+    const queue: Buffer[] = [];
+    let flushScheduled = false;
+    const handleMessage = (msg: Buffer) => {
       if (kind === "RAW") {
         (subsession as RawDatagramSession).emit("rawDatagram", msg);
         return;
@@ -892,12 +961,35 @@ class DatagramServer {
           payload,
         });
       }
-    });
+    };
+    const flush = () => {
+      flushScheduled = false;
+      while (!this.closed && queue.length > 0) {
+        handleMessage(queue.shift()!);
+      }
+    };
+    const enqueue = (msg: Buffer) => {
+      if (this.closed) return;
+      queue.push(msg);
+      if (!flushScheduled) {
+        flushScheduled = true;
+        setImmediate(flush);
+      }
+    };
 
-    server.bind(port); // The port number to listen on
+    server.on("message", enqueue);
+    if (boundSocket) {
+      boundSocket.detachPendingListener();
+      for (const message of boundSocket.pendingMessages) {
+        enqueue(message);
+      }
+    } else {
+      server.bind(port); // The port number to listen on
+    }
   }
 
   public close() {
+    this.closed = true;
     try {
       this.server.close();
     } catch {}
@@ -919,12 +1011,14 @@ export class RawDatagramSession extends (EventEmitter as new () => TypedEmitter<
     id,
     listenUdpPort,
     fromPort,
+    forwardSocket,
   }: {
     host: string;
     port: number;
     id: string;
     listenUdpPort: number;
     fromPort?: number;
+    forwardSocket?: BoundUdpSocket;
   }) {
     super();
     this.id = id;
@@ -934,7 +1028,13 @@ export class RawDatagramSession extends (EventEmitter as new () => TypedEmitter<
     });
     this.port = port;
     this.host = host;
-    this.datagramServer = new DatagramServer(listenUdpPort, this, "RAW");
+    this.datagramServer = new DatagramServer(
+      listenUdpPort,
+      this,
+      "RAW",
+      undefined,
+      forwardSocket,
+    );
   }
 
   public close() {
@@ -982,12 +1082,14 @@ export class RepliableDatagramSession extends (EventEmitter as new () => TypedEm
     id,
     listenUdpPort,
     fromPort,
+    forwardSocket,
   }: {
     host: string;
     port: number;
     id: string;
     listenUdpPort: number;
     fromPort?: number;
+    forwardSocket?: BoundUdpSocket;
   }) {
     super();
     this.id = id;
@@ -1003,6 +1105,7 @@ export class RepliableDatagramSession extends (EventEmitter as new () => TypedEm
       this,
       "REPLIABLE",
       this.fromPort || undefined,
+      forwardSocket,
     );
   }
 

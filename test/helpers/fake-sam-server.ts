@@ -81,6 +81,14 @@ export class FakeSamServer extends EventEmitter {
   public sessionAddResult = "OK";
   public sessionAddMessage: string | undefined;
 
+  public onSessionAdd:
+    | ((
+        command: ParsedSamCommand,
+        connection: FakeSamConnection,
+        server: FakeSamServer,
+      ) => boolean | void)
+    | undefined;
+
   public onStreamConnect:
     | ((
         connection: FakeSamConnection,
@@ -233,6 +241,10 @@ export class FakeSamServer extends EventEmitter {
           if (!Number.isNaN(parsedPort)) {
             this.forwardPorts.set(sessionId, parsedPort);
           }
+        }
+        if (this.onSessionAdd) {
+          const handled = this.onSessionAdd(command, connection, this);
+          if (handled === false) return;
         }
         const message = this.sessionAddMessage
           ? ` MESSAGE="${this.sessionAddMessage}"`

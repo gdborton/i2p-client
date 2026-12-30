@@ -661,6 +661,34 @@ describe("SAM client with fake server", () => {
       expect(rawAddCommand.args.HOST).toBe("127.0.0.1");
     });
 
+    it("binds the UDP forwarding socket before SESSION ADD and keeps early datagrams", async () => {
+      const sam = await startServer();
+      sam.onSessionAdd = (command, _connection, s) => {
+        const id = command.args.ID ?? "";
+        expect(command.args.HOST).toBe("127.0.0.1");
+        void s
+          .sendToForwardPort(id, "DEST FROM_PORT=1 TO_PORT=2\nearly")
+          .then(() => {
+            s.respondToCommand(
+              command,
+              `SESSION STATUS RESULT=OK ID="${id}"\n`,
+            );
+          });
+        return false;
+      };
+      const primary = makePrimary(sam);
+      const datagramSession = await withTimeout(
+        primary.getOrCreateSubsession("app", "DATAGRAM"),
+      );
+      const message = await withTimeout(
+        new Promise<RepliableDatagramEvent>((resolve) => {
+          datagramSession.once("repliableDatagram", resolve);
+        }),
+        500,
+      );
+      expect(message.payload.toString()).toBe("early");
+    });
+
     it("delivers repliable datagrams on wildcard sessions", async () => {
       const sam = await startServer();
       const primary = makePrimary(sam);
