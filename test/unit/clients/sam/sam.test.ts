@@ -1493,6 +1493,53 @@ describe("SAM client with fake server", () => {
       expect(message.payload.toString()).toBe("early");
     });
 
+    it("supports RAW PROTOCOL/HEADER options and per-session protocol", async () => {
+      const sam = await startServer();
+      const primary = makePrimary(sam);
+      const rawSession = await withTimeout(
+        primary.getOrCreateSubsession("raw-options", "RAW", 13, {
+          protocol: 7,
+          header: true,
+        }),
+      );
+      const addCommand = await sam.waitForCommand(
+        (cmd) =>
+          cmd.name === "SESSION ADD" && cmd.args.STYLE === "RAW",
+      );
+      expect(addCommand.args.PROTOCOL).toBe("7");
+      expect(addCommand.args.HEADER).toBe("true");
+      const sessionId = addCommand.args.ID;
+
+      rawSession.sendRawDatagram(
+        "example.i2p",
+        1,
+        2,
+        Buffer.from("raw"),
+      );
+      const sent = await sam.waitForUdpDatagram();
+      expect(sent.toString("utf8").split("\n")[0]).toContain("PROTOCOL=7");
+
+      const headerPromise = withTimeout(
+        new Promise<{
+          payload: Buffer;
+          fromPort: number;
+          toPort: number;
+          protocol: number;
+        }>((resolve) => {
+          rawSession.once("rawDatagramHeader", resolve);
+        }),
+      );
+      await sam.sendToForwardPort(
+        sessionId,
+        "PROTOCOL=7 FROM_PORT=11 TO_PORT=13\npayload",
+      );
+      const headerEvent = await headerPromise;
+      expect(headerEvent.payload.toString()).toBe("payload");
+      expect(headerEvent.fromPort).toBe(11);
+      expect(headerEvent.toPort).toBe(13);
+      expect(headerEvent.protocol).toBe(7);
+    });
+
     it("delivers repliable datagrams on wildcard sessions", async () => {
       const sam = await startServer();
       const primary = makePrimary(sam);

@@ -186,6 +186,12 @@ export function extractSigningPrivateKey(
 
 type SessionType = "STREAM" | "DATAGRAM" | "RAW";
 
+export type SubsessionOptions = {
+  toPort?: number;
+  protocol?: number;
+  header?: boolean;
+};
+
 const LOOKUP_CACHE_TTL_MS = 5 * 60 * 1000;
 const cachedLookups = new QuickLRU<string, { value: string; expiresAt: number }>({
   maxSize: 1000,
@@ -749,9 +755,11 @@ class ControlSocket extends BaseSamSocket {
     id: string;
     fromPort?: number;
     toPort?: number;
+    protocol?: number;
+    header?: boolean;
   }): Promise<Subsession> {
     return this.enqueue(async () => {
-      const { style, id, fromPort, toPort } = opts;
+      const { style, id, fromPort, toPort, protocol, header } = opts;
       // I haven't been able to get any responses on port14, so let's listen for everything on 13
       // const fromPort = fPort === 13 ? 0 : fPort;
       await this.primarySessionCreated();
@@ -809,6 +817,8 @@ class ControlSocket extends BaseSamSocket {
                   listenUdpPort,
                   fromPort,
                   forwardSocket: bound,
+                  protocol,
+                  header,
                 }),
               );
               break;
@@ -845,6 +855,14 @@ class ControlSocket extends BaseSamSocket {
         if (fromPort) sessionArgs.push(`FROM_PORT=${fromPort}`);
         if (toPort) sessionArgs.push(`TO_PORT=${toPort}`);
         if (fromPort) sessionArgs.push(`LISTEN_PORT=${fromPort}`);
+        if (style === "RAW") {
+          if (protocol !== undefined) {
+            sessionArgs.push(`PROTOCOL=${protocol}`);
+          }
+          if (header !== undefined) {
+            sessionArgs.push(`HEADER=${header ? "true" : "false"}`);
+          }
+        }
         if (style !== "STREAM") {
           const localAddress = this.socket.localAddress;
           const forwardHost =
@@ -1524,7 +1542,7 @@ class DatagramServer {
   constructor(
     port: number,
     subsession: Subsession,
-    kind: "REPLIABLE" | "RAW",
+    kind: "REPLIABLE" | "RAW" | "RAW_HEADER",
     expectedToPort?: number,
     boundSocket?: BoundUdpSocket,
   ) {
@@ -1543,6 +1561,28 @@ class DatagramServer {
     const handleMessage = (msg: Buffer) => {
       if (kind === "RAW") {
         (subsession as RawDatagramSession).emit("rawDatagram", msg);
+        return;
+      }
+      if (kind === "RAW_HEADER") {
+        const firstLineBreak = msg.indexOf(0x0a);
+        if (firstLineBreak === -1) return;
+        const header = msg
+          .subarray(0, firstLineBreak)
+          .toString("utf8")
+          .replace(/\r$/, "");
+        const args: Record<string, string> = {};
+        for (const token of header.trim().split(/\s+/)) {
+          const eqIndex = token.indexOf("=");
+          if (eqIndex === -1) continue;
+          args[token.slice(0, eqIndex)] = token.slice(eqIndex + 1);
+        }
+        const payload = msg.subarray(firstLineBreak + 1);
+        (subsession as RawDatagramSession).emit("rawDatagramHeader", {
+          payload,
+          fromPort: parseInt(args.FROM_PORT ?? "0", 10),
+          toPort: parseInt(args.TO_PORT ?? "0", 10),
+          protocol: parseInt(args.PROTOCOL ?? "18", 10),
+        });
         return;
       }
       const firstLineBreak = msg.indexOf(0x0a);
@@ -1614,14 +1654,23 @@ class DatagramServer {
   }
 }
 export type RawDatagramEvent = Buffer;
+export type RawDatagramHeaderEvent = {
+  payload: Buffer;
+  fromPort: number;
+  toPort: number;
+  protocol: number;
+};
 type RawDGEvents = {
   rawDatagram: (payload: RawDatagramEvent) => void;
+  rawDatagramHeader: (event: RawDatagramHeaderEvent) => void;
 };
 export class RawDatagramSession extends (EventEmitter as new () => TypedEmitter<RawDGEvents>) {
   public id: string;
   private socket: dgram.Socket;
   private host: string;
   private port: number;
+  private protocol: number;
+  private header: boolean;
   private datagramServer: DatagramServer;
   constructor({
     host,
@@ -1630,6 +1679,8 @@ export class RawDatagramSession extends (EventEmitter as new () => TypedEmitter<
     listenUdpPort,
     fromPort,
     forwardSocket,
+    protocol,
+    header,
   }: {
     host: string;
     port: number;
@@ -1637,9 +1688,13 @@ export class RawDatagramSession extends (EventEmitter as new () => TypedEmitter<
     listenUdpPort: number;
     fromPort?: number;
     forwardSocket?: BoundUdpSocket;
+    protocol?: number;
+    header?: boolean;
   }) {
     super();
     this.id = id;
+    this.protocol = protocol ?? 18;
+    this.header = header === true;
     this.socket = dgram.createSocket("udp4");
     this.socket.on("error", (err) => {
       console.error("SAM UDP socket error:", err);
@@ -1649,7 +1704,7 @@ export class RawDatagramSession extends (EventEmitter as new () => TypedEmitter<
     this.datagramServer = new DatagramServer(
       listenUdpPort,
       this,
-      "RAW",
+      this.header ? "RAW_HEADER" : "RAW",
       undefined,
       forwardSocket,
     );
@@ -1690,7 +1745,9 @@ export class RawDatagramSession extends (EventEmitter as new () => TypedEmitter<
     const normalizedDestination = normalizeDestination(destination);
 
     // Build header as plain string first
-    const headerStr = `3.0 ${this.id} ${normalizedDestination} FROM_PORT=${fromPort} TO_PORT=${destinationPort}\n`;
+    const protocolOption =
+      this.protocol !== 18 ? ` PROTOCOL=${this.protocol}` : "";
+    const headerStr = `3.0 ${this.id} ${normalizedDestination} FROM_PORT=${fromPort} TO_PORT=${destinationPort}${protocolOption}\n`;
     const header = Buffer.from(headerStr);
     const message = Buffer.concat([header, payload]);
     this.socket.send(message, this.port, this.host);
@@ -1855,6 +1912,7 @@ export class PrimarySession {
     applicationName: string,
     type: T,
     fromPort?: number,
+    options: SubsessionOptions = {},
   ): Promise<InstanceType<(typeof SessionMap)[T]>> {
     if (
       typeof applicationName !== "string" ||
@@ -1869,7 +1927,13 @@ export class PrimarySession {
       throw new Error("PrimarySession is closed");
     }
     const requestedPort = fromPort ?? 0;
-    const cacheKey = `${applicationName}:${type}:${requestedPort}`;
+    const { toPort, protocol, header } = options;
+    const optionKey = [
+      toPort ?? 0,
+      protocol ?? 18,
+      header ? 1 : 0,
+    ].join(":");
+    const cacheKey = `${applicationName}:${type}:${requestedPort}:${optionKey}`;
     const existingSubsession = this.subsessionMap.get(cacheKey);
     if (existingSubsession) {
       return existingSubsession as Promise<
@@ -1901,15 +1965,26 @@ export class PrimarySession {
       allocatedPort = requestedPort;
     }
     usedPortsForStyle.add(allocatedPort);
-    const id =
+    const optionIdParts: string[] = [];
+    if (toPort !== undefined) optionIdParts.push(`t${toPort}`);
+    if (protocol !== undefined) optionIdParts.push(`p${protocol}`);
+    if (header !== undefined) optionIdParts.push(`h${header ? 1 : 0}`);
+    const baseId =
       allocatedPort === 0
         ? `${applicationName}-${type}-${this.sessionId}`
         : `${applicationName}-${type}-${this.sessionId}-${allocatedPort}`;
+    const id =
+      optionIdParts.length > 0
+        ? `${baseId}-${optionIdParts.join("-")}`
+        : baseId;
     let subsessionPromise = this.controlSocket
       .addSession({
         style: type as SessionType,
         id,
         fromPort: effectiveFromPort,
+        toPort,
+        protocol,
+        header,
       })
       .then((subsession) => {
         if (this.closed) {
