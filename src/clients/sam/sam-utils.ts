@@ -1,3 +1,24 @@
+const unquoteSamValue = (value: string): string => {
+  const trimmed = value.trim();
+  if (!(trimmed.startsWith('"') && trimmed.endsWith('"'))) return value;
+  const inner = trimmed.slice(1, -1);
+  let result = "";
+  for (let i = 0; i < inner.length; i++) {
+    const char = inner[i];
+    if (char === "\\" && i + 1 < inner.length) {
+      const next = inner[++i];
+      if (next === '"' || next === "\\") {
+        result += next;
+      } else {
+        result += `\\${next}`;
+      }
+    } else {
+      result += char;
+    }
+  }
+  return result;
+};
+
 export enum SamReplies {
   REPLY_HELLO = "HELLO REPLY",
   REPLY_STREAM = "STREAM STATUS",
@@ -119,7 +140,9 @@ export const parseMessage = <T extends SamReplies>(msg: string): Args[T] => {
     const value = arg.substring(eqIndex + 1);
     if (key) {
       try {
-        argsObj[key] = value.startsWith('"') ? JSON.parse(value) : value;
+        argsObj[key] = value.startsWith('"')
+          ? unquoteSamValue(value)
+          : value;
       } catch (e) {
         console.error(`Error parsing msg '${msg}'`, e);
         throw new Error("Error parsing value");

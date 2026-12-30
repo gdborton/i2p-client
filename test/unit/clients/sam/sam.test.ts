@@ -478,6 +478,21 @@ describe("SAM client with fake server", () => {
       expect(new Set(addCommands.map((cmd) => cmd.args.ID)).size).toBe(2);
     });
 
+    it("rejects invalid session option keys", async () => {
+      const sam = await startServer();
+      expect(
+        () =>
+          new PrimarySession({
+            host: sam.host,
+            tcpPort: sam.port,
+            udpPort: sam.udpPort,
+            publicKey: "public",
+            privateKey: "private",
+            options: { "bad key": "value" },
+          }),
+      ).toThrow(/invalid.*option/i);
+    });
+
     it("rejects subsession names containing whitespace before sending commands", async () => {
       const sam = await startServer();
       const primary = makePrimary(sam);

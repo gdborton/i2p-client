@@ -68,5 +68,19 @@ describe("sam-utils", () => {
         type: "SESSION STATUS",
       });
     });
+
+    it("keeps non-SAM backslash sequences literal", () => {
+      expect(
+        parseMessage(
+          'SESSION STATUS RESULT=I2P_ERROR MESSAGE="line\\nnext"',
+        ),
+      ).toEqual({
+        args: {
+          MESSAGE: "line\\nnext",
+          RESULT: "I2P_ERROR",
+        },
+        type: "SESSION STATUS",
+      });
+    });
   });
 });

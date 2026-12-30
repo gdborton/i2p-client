@@ -1353,6 +1353,13 @@ export class PrimarySession {
   }) {
     this.sessionId = randomBytes(4).readUInt32BE(0);
     this.udpPort = udpPort;
+    if (options) {
+      for (const key of Object.keys(options)) {
+        if (!key || /[\s"\\=]/.test(key)) {
+          throw new Error(`Invalid SAM session option key: ${key}`);
+        }
+      }
+    }
     this.controlSocket = new ControlSocket({
       host,
       port: tcpPort,
