@@ -33,7 +33,6 @@ describe("createFetch with fake SAM server", () => {
       host: sam.host,
       tcpPort: sam.port,
       udpPort: sam.udpPort,
-      publicKey: "public",
       privateKey: "private",
     });
     sessions.push(primary);

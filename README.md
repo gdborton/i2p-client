@@ -15,7 +15,6 @@ const primarySession = new PrimarySession({
   host: samHost,
   tcpPort: samTcpPort,
   udpPort: samUdpPort,
-  publicKey: destination.public,
   privateKey: destination.private,
 });
 

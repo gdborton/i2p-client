@@ -51,7 +51,6 @@ describe("SAM client with fake server", () => {
       host: sam.host,
       tcpPort: sam.port,
       udpPort: sam.udpPort,
-      publicKey: "public",
       privateKey: "private",
     });
     sessions.push(primary);
@@ -147,7 +146,6 @@ describe("SAM client with fake server", () => {
         host: sam.host,
         tcpPort: sam.port,
         udpPort: sam.udpPort,
-        publicKey: "public",
         privateKey: "private",
         timeoutMs: 50,
       });
@@ -177,7 +175,6 @@ describe("SAM client with fake server", () => {
         host: sam.host,
         tcpPort: sam.port,
         udpPort: sam.udpPort,
-        publicKey: "public",
         privateKey: "private",
         user: 'u"ser',
         password: "p\\ass",
@@ -200,7 +197,6 @@ describe("SAM client with fake server", () => {
             host: sam.host,
             tcpPort: sam.port,
             udpPort: sam.udpPort,
-            publicKey: "public",
             privateKey: "private",
             user: "only-user",
           }),
@@ -214,7 +210,6 @@ describe("SAM client with fake server", () => {
         host: sam.host,
         tcpPort: sam.port,
         udpPort: sam.udpPort,
-        publicKey: "public",
         privateKey: "private",
         tls: { rejectUnauthorized: false },
       });
@@ -546,7 +541,6 @@ describe("SAM client with fake server", () => {
             host: sam.host,
             tcpPort: sam.port,
             udpPort: sam.udpPort,
-            publicKey: "public",
             privateKey: "private",
             options: { "bad key": "value" },
           }),

@@ -1418,7 +1418,6 @@ export class PrimarySession {
     host,
     tcpPort,
     udpPort,
-    publicKey,
     privateKey,
     options,
     timeoutMs,
@@ -1429,7 +1428,6 @@ export class PrimarySession {
     host: string;
     tcpPort: number;
     udpPort: number;
-    publicKey: string;
     privateKey: string;
     options?: Record<string, string>;
     timeoutMs?: number;

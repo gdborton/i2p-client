@@ -47,14 +47,12 @@ describe.skipIf(!samAvailable)(
           host: samHost,
           tcpPort: samTcpPort,
           udpPort: samUdpPort, // use standard default UDP port
-          publicKey: dest1.public,
           privateKey: dest1.private,
         });
         const primary2 = new PrimarySession({
           host: samHost,
           tcpPort: samTcpPort,
           udpPort: samUdpPort, // use standard default UDP port
-          publicKey: dest2.public,
           privateKey: dest2.private,
         });
 
@@ -146,14 +144,12 @@ describe.skipIf(!samAvailable)(
           host: samHost,
           tcpPort: samTcpPort,
           udpPort: samUdpPort,
-          publicKey: dest1.public,
           privateKey: dest1.private,
         });
         const primary2 = new PrimarySession({
           host: samHost,
           tcpPort: samTcpPort,
           udpPort: samUdpPort,
-          publicKey: dest2.public,
           privateKey: dest2.private,
         });
 
@@ -227,14 +223,12 @@ describe.skipIf(!samAvailable)(
           host: samHost,
           tcpPort: samTcpPort,
           udpPort: 0, // not used for STREAM, but required by constructor
-          publicKey: dest1.public,
           privateKey: dest1.private,
         });
         const primary2 = new PrimarySession({
           host: samHost,
           tcpPort: samTcpPort,
           udpPort: 0, // not used for STREAM, but required by constructor
-          publicKey: dest2.public,
           privateKey: dest2.private,
         });
 
@@ -333,14 +327,12 @@ describe.skipIf(!samAvailable)(
           host: samHost,
           tcpPort: samTcpPort,
           udpPort: 0,
-          publicKey: destA.public,
           privateKey: destA.private,
         });
         const primaryB = new PrimarySession({
           host: samHost,
           tcpPort: samTcpPort,
           udpPort: 0,
-          publicKey: destB.public,
           privateKey: destB.private,
         });
 
@@ -426,14 +418,12 @@ describe.skipIf(!samAvailable)(
           host: samHost,
           tcpPort: samTcpPort,
           udpPort: samUdpPort,
-          publicKey: dest1.public,
           privateKey: dest1.private,
         });
         const primary2 = new PrimarySession({
           host: samHost,
           tcpPort: samTcpPort,
           udpPort: samUdpPort,
-          publicKey: dest2.public,
           privateKey: dest2.private,
         });
 
@@ -482,14 +472,12 @@ describe.skipIf(!samAvailable)(
           host: samHost,
           tcpPort: samTcpPort,
           udpPort: samUdpPort,
-          publicKey: dest1.public,
           privateKey: dest1.private,
         });
         const primary2 = new PrimarySession({
           host: samHost,
           tcpPort: samTcpPort,
           udpPort: samUdpPort,
-          publicKey: dest2.public,
           privateKey: dest2.private,
         });
 
@@ -549,14 +537,12 @@ describe.skipIf(!samAvailable)(
           host: samHost,
           tcpPort: samTcpPort,
           udpPort: samUdpPort,
-          publicKey: dest1.public,
           privateKey: dest1.private,
         });
         const primary2 = new PrimarySession({
           host: samHost,
           tcpPort: samTcpPort,
           udpPort: samUdpPort,
-          publicKey: dest2.public,
           privateKey: dest2.private,
         });
 
@@ -607,14 +593,12 @@ describe.skipIf(!samAvailable)(
           host: samHost,
           tcpPort: samTcpPort,
           udpPort: samUdpPort,
-          publicKey: dest1.public,
           privateKey: dest1.private,
         });
         const primary2 = new PrimarySession({
           host: samHost,
           tcpPort: samTcpPort,
           udpPort: samUdpPort,
-          publicKey: dest2.public,
           privateKey: dest2.private,
         });
 
@@ -665,14 +649,12 @@ describe.skipIf(!samAvailable)(
           host: samHost,
           tcpPort: samTcpPort,
           udpPort: 0,
-          publicKey: dest1.public,
           privateKey: dest1.private,
         });
         const primary2 = new PrimarySession({
           host: samHost,
           tcpPort: samTcpPort,
           udpPort: 0,
-          publicKey: dest2.public,
           privateKey: dest2.private,
         });
 
@@ -720,14 +702,12 @@ describe.skipIf(!samAvailable)(
           host: samHost,
           tcpPort: samTcpPort,
           udpPort: 0,
-          publicKey: dest1.public,
           privateKey: dest1.private,
         });
         const primary2 = new PrimarySession({
           host: samHost,
           tcpPort: samTcpPort,
           udpPort: 0,
-          publicKey: dest2.public,
           privateKey: dest2.private,
         });
 
