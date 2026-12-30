@@ -593,7 +593,15 @@ class ControlSocket extends BaseSamSocket {
         if (fromPort) sessionArgs.push(`FROM_PORT=${fromPort}`);
         if (toPort) sessionArgs.push(`TO_PORT=${toPort}`);
         if (fromPort) sessionArgs.push(`LISTEN_PORT=${fromPort}`);
-        if (style !== "STREAM") sessionArgs.push(`PORT=${listenUdpPort}`);
+        if (style !== "STREAM") {
+          const localAddress = this.socket.localAddress;
+          const forwardHost =
+            localAddress && !localAddress.includes(":")
+              ? localAddress
+              : "127.0.0.1";
+          sessionArgs.push(`HOST=${forwardHost}`);
+          sessionArgs.push(`PORT=${listenUdpPort}`);
+        }
         const sessionMessage = `${sessionArgs.join(" ")}\n`;
         this.socket.write(sessionMessage);
       });

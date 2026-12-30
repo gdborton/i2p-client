@@ -643,6 +643,24 @@ describe("SAM client with fake server", () => {
   });
 
   describe("datagram parsing", () => {
+    it("sends HOST when creating datagram/RAW forwarding sessions", async () => {
+      const sam = await startServer();
+      const primary = makePrimary(sam);
+
+      await withTimeout(primary.getOrCreateSubsession("app", "DATAGRAM"));
+      const addCommand = await sam.waitForCommand(
+        (cmd) =>
+          cmd.name === "SESSION ADD" && cmd.args.STYLE === "DATAGRAM",
+      );
+      expect(addCommand.args.HOST).toBe("127.0.0.1");
+
+      await withTimeout(primary.getOrCreateSubsession("app", "RAW"));
+      const rawAddCommand = await sam.waitForCommand(
+        (cmd) => cmd.name === "SESSION ADD" && cmd.args.STYLE === "RAW",
+      );
+      expect(rawAddCommand.args.HOST).toBe("127.0.0.1");
+    });
+
     it("delivers repliable datagrams on wildcard sessions", async () => {
       const sam = await startServer();
       const primary = makePrimary(sam);
