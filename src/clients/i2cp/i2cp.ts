@@ -182,7 +182,10 @@ type PortEvents = {
   nonRepliableMessage: (sourcePort: number, payload: Buffer) => void;
 };
 
-const lookupCache: LRU<string, Buffer> = new LRU({ maxSize: 1000 });
+const LOOKUP_CACHE_TTL_MS = 5 * 60 * 1000;
+const lookupCache: LRU<string, { value: Buffer; expiresAt: number }> = new LRU({
+  maxSize: 1000,
+});
 
 export class I2CPPort extends (EventEmitter as new () => TypedEmitter<PortEvents>) {
   public portNumber: number;
@@ -525,24 +528,32 @@ export class I2CPSession extends (EventEmitter as new () => TypedEmitter<Events>
     };
     this.socket = new Socket().connect(socketConfig);
     let reconnectTimer: NodeJS.Timeout | null = null;
+    const clearReconnectTimer = () => {
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+    };
     this.socket.on("connect", () => {
-      clearInterval(reconnectTimer!);
+      clearReconnectTimer();
       this.socketConnected = true;
     });
     const attemptReconnect = () => {
-      reconnectTimer = setInterval(() => {
-        clearInterval(reconnectTimer!);
-        if (this.socketConnected) return;
+      if (this.socketConnected || reconnectTimer) return;
+      reconnectTimer = setTimeout(() => {
         reconnectTimer = null;
+        if (this.socketConnected) return;
         this.socket.connect(socketConfig);
       }, 5000);
+      reconnectTimer.unref?.();
     };
     this.socket.on("close", () => {
       this.socketConnected = false;
-      // reconnect logic can be added here
+      clearReconnectTimer();
       attemptReconnect();
     });
-    this.socket.on("error", (error) => {
+    this.socket.on("error", () => {
+      this.socketConnected = false;
       attemptReconnect();
     });
     this.socket.on("data", (data) => this.handleSocketData(data));
@@ -643,7 +654,12 @@ export class I2CPSession extends (EventEmitter as new () => TypedEmitter<Events>
     if (!this.sessionId) throw new Error("Session not started yet");
     const sessionId = this.sessionId;
     const cached = lookupCache.get(destString);
-    if (cached) return Promise.resolve(cached);
+    if (cached) {
+      if (cached.expiresAt > Date.now()) {
+        return Promise.resolve(cached.value);
+      }
+      lookupCache.delete(destString);
+    }
     return new Promise((resolve, reject) => {
       const lookupId = this.generateLookupId();
       let timeout: NodeJS.Timeout;
@@ -960,7 +976,10 @@ export class I2CPSession extends (EventEmitter as new () => TypedEmitter<Events>
     const [queryString, resolve, reject] = handlers;
     if (resultCode === HOST_REPLY_STATUS.SUCCESS) {
       const buff = new Destination(data.subarray(7)).buffer;
-      lookupCache.set(queryString, buff);
+      lookupCache.set(queryString, {
+        value: buff,
+        expiresAt: Date.now() + LOOKUP_CACHE_TTL_MS,
+      });
       return resolve(buff);
     } else {
       switch (resultCode) {
