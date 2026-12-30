@@ -247,9 +247,6 @@ export class Destination {
   }
 
   public verifyPayload(data: Buffer, signature: Uint8Array) {
-    if (this.signingPublicKeyType === SIGNING_PUBLIC_KEY_TYPE.DSA_SHA1) {
-      return this.verify(createHash("sha256").update(data).digest(), signature);
-    }
     return this.verify(data, signature);
   }
 
@@ -304,12 +301,7 @@ export class LocalDestination extends Destination {
   }
 
   signPayload(data: Buffer): Buffer {
-    if (this.signingPublicKeyType === SIGNING_PUBLIC_KEY_TYPE.DSA_SHA1) {
-      const sigBuff = this.sign(createHash("sha256").update(data).digest());
-      return sigBuff;
-    } else {
-      return this.sign(data);
-    }
+    return this.sign(data);
   }
 }
 

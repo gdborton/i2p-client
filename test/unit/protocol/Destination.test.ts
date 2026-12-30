@@ -77,6 +77,18 @@ describe("Destination", () => {
     expect(destination.verify(data, sig)).toBeTruthy();
   });
 
+  test("DSA payload signatures use SHA1withDSA over the raw payload", () => {
+    const { destination } = generateLocalDestination(
+      SIGNING_PUBLIC_KEY_TYPE.DSA_SHA1,
+    );
+    const data = Buffer.from("payload signed with DSA");
+    const rawSig = destination.sign(data);
+    const payloadSig = destination.signPayload(data);
+    expect(payloadSig.equals(rawSig)).toBe(true);
+    expect(destination.verifyPayload(data, payloadSig)).toBe(true);
+    expect(destination.verifyPayload(data, rawSig)).toBe(true);
+  });
+
   test("should support ECDSA_SHA256_P521 destinations", () => {
     const { destination, privateSigningKey, publicSigningKey } =
       generateLocalDestination(SIGNING_PUBLIC_KEY_TYPE.ECDSA_SHA512_P521);
