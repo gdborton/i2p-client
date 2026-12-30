@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  extractSigningPrivateKey,
   PrimarySession,
   StreamAcceptSocket,
   type RepliableDatagramEvent,
@@ -8,6 +9,7 @@ import {
   generateLocalDestination,
   SIGNING_PUBLIC_KEY_TYPE,
 } from "../../../../src/protocol/Destination";
+import { bufferDestinationToString } from "../../../../src/utils/utils";
 import { FakeSamServer } from "../../../helpers/fake-sam-server";
 
 const withTimeout = <T>(promise: Promise<T>, timeoutMs = 500): Promise<T> => {
@@ -349,6 +351,126 @@ describe("SAM client with fake server", () => {
         "AAAA",
       );
       expect(lookupCount).toBe(1);
+    });
+  });
+
+  describe("destination validation", () => {
+    it("rejects stream destinations containing whitespace", async () => {
+      const sam = await startServer();
+      const primary = makePrimary(sam);
+      const streamSession = await withTimeout(
+        primary.getOrCreateSubsession("app", "STREAM"),
+      );
+
+      await expect(
+        streamSession.createStream({
+          destination: "bad destination",
+          fromPort: 0,
+          toPort: 0,
+        }),
+      ).rejects.toThrow(/whitespace|invalid/i);
+      expect(
+        sam.commands.some((cmd) => cmd.name === "STREAM CONNECT"),
+      ).toBe(false);
+    });
+
+    it("pads base64 destinations when opening a stream", async () => {
+      const sam = await startServer();
+      const primary = makePrimary(sam);
+      const { destination } = generateLocalDestination(
+        SIGNING_PUBLIC_KEY_TYPE.EdDSA_SHA512_Ed25519,
+      );
+      const unpadded = destination.string.replace(/=+$/, "");
+      expect(unpadded.length % 4).not.toBe(0);
+      const streamSession = await withTimeout(
+        primary.getOrCreateSubsession("app", "STREAM"),
+      );
+
+      await withTimeout(
+        streamSession.createStream({
+          destination: unpadded,
+          fromPort: 0,
+          toPort: 0,
+        }),
+      );
+      const command = await sam.waitForCommand(
+        (cmd) => cmd.name === "STREAM CONNECT",
+      );
+      expect(command.args.DESTINATION).toBe(destination.string);
+    });
+
+    it("rejects datagram destinations containing whitespace", async () => {
+      const sam = await startServer();
+      const primary = makePrimary(sam);
+      const datagramSession = await withTimeout(
+        primary.getOrCreateSubsession("app", "DATAGRAM"),
+      );
+
+      await expect(
+        datagramSession.sendRepliableDatagram(
+          "bad destination",
+          1,
+          2,
+          Buffer.from("hello"),
+        ),
+      ).rejects.toThrow(/whitespace|invalid/i);
+      expect(sam.datagrams.length).toBe(0);
+    });
+
+    it("pads base64 destinations when sending datagrams", async () => {
+      const sam = await startServer();
+      const primary = makePrimary(sam);
+      const { destination } = generateLocalDestination(
+        SIGNING_PUBLIC_KEY_TYPE.EdDSA_SHA512_Ed25519,
+      );
+      const unpadded = destination.string.replace(/=+$/, "");
+      const rawSession = await withTimeout(
+        primary.getOrCreateSubsession("app", "RAW"),
+      );
+
+      rawSession.sendRawDatagram(unpadded, 1, 2, Buffer.from("hello"));
+      const datagram = await sam.waitForUdpDatagram();
+      const header = datagram.toString("utf8").split("\n")[0];
+      expect(header.split(" ")[2]).toBe(destination.string);
+    });
+
+    it("extracts the Ed25519 signing key and rejects invalid blobs", () => {
+      const { destination, privateSigningKey, publicSigningKey } =
+        generateLocalDestination(SIGNING_PUBLIC_KEY_TYPE.EdDSA_SHA512_Ed25519);
+      expect(publicSigningKey.byteLength).toBe(32);
+      const validPrivate = bufferDestinationToString(
+        Buffer.concat([
+          destination.buffer,
+          Buffer.alloc(256),
+          Buffer.from(privateSigningKey),
+        ]),
+      );
+      expect(
+        extractSigningPrivateKey(destination.string, validPrivate).equals(
+          Buffer.from(privateSigningKey),
+        ),
+      ).toBe(true);
+
+      const truncated = bufferDestinationToString(
+        Buffer.concat([destination.buffer, Buffer.alloc(10)]),
+      );
+      expect(() =>
+        extractSigningPrivateKey(destination.string, truncated),
+      ).toThrow(/too short/i);
+
+      const { destination: dsaDestination } = generateLocalDestination(
+        SIGNING_PUBLIC_KEY_TYPE.DSA_SHA1,
+      );
+      const dsaPrivate = bufferDestinationToString(
+        Buffer.concat([
+          dsaDestination.buffer,
+          Buffer.alloc(256),
+          Buffer.alloc(20),
+        ]),
+      );
+      expect(() =>
+        extractSigningPrivateKey(dsaDestination.string, dsaPrivate),
+      ).toThrow(/Ed25519|Unsupported/i);
     });
   });
 

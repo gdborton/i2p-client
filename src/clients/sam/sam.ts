@@ -9,7 +9,7 @@ import {
   b64stringToB32String,
   stringDestinationToBuffer,
 } from "../../utils/utils.js";
-import { Destination } from "../../protocol/Destination.js";
+import { Destination, SIGNING_PUBLIC_KEY_TYPE } from "../../protocol/Destination.js";
 import { parseMessage, SamReplies } from "./sam-utils.js";
 import QuickLRU from "quick-lru";
 
@@ -87,20 +87,32 @@ export function extractSigningPrivateKey(
 
   // Parse the destination to get its byte length
   const destination = new Destination(publicBuffer);
+  if (
+    destination.signingPublicKeyType !==
+    SIGNING_PUBLIC_KEY_TYPE.EdDSA_SHA512_Ed25519
+  ) {
+    throw new Error(
+      `Unsupported signing key type ${destination.signingPublicKeyType}; expected Ed25519 (7)`,
+    );
+  }
   const destinationLength = destination.byteLength;
 
   // The private key structure is:
   // [Destination][256-byte unused private key][Signing Private Key]
   const unusedPrivateKeyLength = 256;
   const signingKeyStart = destinationLength + unusedPrivateKeyLength;
+  const signingKeyLength = 32;
+  if (privateBuffer.byteLength < signingKeyStart + signingKeyLength) {
+    throw new Error("Private key blob is too short for a signing private key");
+  }
 
   // For Ed25519 (SIGNATURE_TYPE=7), the signing private key is 32 bytes
-  const signingPrivateKey = privateBuffer.subarray(
-    signingKeyStart,
-    signingKeyStart + 32,
+  return Buffer.from(
+    privateBuffer.subarray(
+      signingKeyStart,
+      signingKeyStart + signingKeyLength,
+    ),
   );
-
-  return signingPrivateKey;
 }
 
 type SessionType = "STREAM" | "DATAGRAM" | "RAW";
@@ -648,11 +660,12 @@ export class StreamSocket extends BaseSamSocket {
     destination: string;
     sessionId: string;
   }) {
+    const normalizedDestination = normalizeDestination(destination);
     super({ host, port });
     this.helloCompleted
       .then(() => {
         this.socket.write(
-          `STREAM CONNECT ID=${sessionId} DESTINATION=${destination} FROM_PORT=${fromPort} TO_PORT=${toPort}\n`,
+          `STREAM CONNECT ID=${sessionId} DESTINATION=${normalizedDestination} FROM_PORT=${fromPort} TO_PORT=${toPort}\n`,
         );
       })
       .catch(() => {});
@@ -888,16 +901,10 @@ export class RawDatagramSession extends (EventEmitter as new () => TypedEmitter<
     destinationPort: number,
     payload: Buffer,
   ) {
-    // Add base64 padding if missing (emissary requires it)
-    const paddedDestination = addBase64Padding(destination);
-
-    // Validate destination has no whitespace
-    if (paddedDestination.includes(" ") || paddedDestination.includes("\n")) {
-      console.error("ERROR: Destination contains whitespace!");
-    }
+    const normalizedDestination = normalizeDestination(destination);
 
     // Build header as plain string first
-    const headerStr = `3.0 ${this.id} ${paddedDestination} FROM_PORT=${fromPort} TO_PORT=${destinationPort}\n`;
+    const headerStr = `3.0 ${this.id} ${normalizedDestination} FROM_PORT=${fromPort} TO_PORT=${destinationPort}\n`;
     const header = Buffer.from(headerStr);
     const message = Buffer.concat([header, payload]);
     this.socket.send(message, this.port, this.host);
@@ -964,16 +971,10 @@ export class RepliableDatagramSession extends (EventEmitter as new () => TypedEm
     destinationPort: number,
     payload: Buffer,
   ) {
-    // Add base64 padding if missing (emissary requires it)
-    const paddedDestination = addBase64Padding(destination);
-
-    // Validate destination has no whitespace
-    if (paddedDestination.includes(" ") || paddedDestination.includes("\n")) {
-      console.error("ERROR: Destination contains whitespace!");
-    }
+    const normalizedDestination = normalizeDestination(destination);
 
     // Build header as plain string first
-    const headerStr = `3.0 ${this.id} ${paddedDestination} FROM_PORT=${sourcePort} TO_PORT=${destinationPort}\n`;
+    const headerStr = `3.0 ${this.id} ${normalizedDestination} FROM_PORT=${sourcePort} TO_PORT=${destinationPort}\n`;
 
     const header = Buffer.from(headerStr);
     const message = Buffer.concat([header, payload]);
