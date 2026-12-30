@@ -85,3 +85,68 @@ jobs:
 
       - name: Run tests
         run: npm test
+
+  i2pd:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+
+      - name: Install pnpm
+        run: npm install -g pnpm
+
+      - name: Install dependencies
+        run: pnpm install
+
+      - name: Install i2pd
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y i2pd
+
+      - name: Configure and start i2pd
+        run: |
+          mkdir -p /tmp/i2pd-data
+          cat > /tmp/i2pd.conf <<'EOF'
+          daemon = false
+          notransit = true
+          bandwidth = L
+          share = 0
+          [sam]
+          enabled = true
+          address = 127.0.0.1
+          port = 7656
+          [http]
+          enabled = false
+          [httpproxy]
+          enabled = false
+          [socksproxy]
+          enabled = false
+          EOF
+          i2pd --conf=/tmp/i2pd.conf --datadir=/tmp/i2pd-data > /tmp/i2pd.log 2>&1 &
+
+      - name: Wait for i2pd SAM
+        run: |
+          for attempt in {1..30}; do
+            if timeout 5 bash -c 'until nc -z 127.0.0.1 7656; do sleep 2; done'; then
+              echo "i2pd SAM ready on attempt $attempt"
+              break
+            fi
+            if [ $attempt -eq 30 ]; then
+              cat /tmp/i2pd.log || true
+              exit 1
+            fi
+          done
+          # Give the router time to bootstrap peers before tunnel creation tests.
+          sleep 20
+
+      - name: Run STREAM SAM integration tests against i2pd
+        env:
+          I2P_ROUTER: i2pd
+        run: pnpm test:integration
+
+      - name: Show i2pd log on failure
+        if: failure()
+        run: tail -n 200 /tmp/i2pd.log || true
