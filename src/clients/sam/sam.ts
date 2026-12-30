@@ -23,6 +23,31 @@ function addBase64Padding(str: string): string {
   return str + "=".repeat(4 - remainder);
 }
 
+function normalizeDestination(destination: string): string {
+  if (typeof destination !== "string" || destination.length === 0) {
+    throw new Error("Destination must be a non-empty string");
+  }
+  if (/[\s"\\]/.test(destination)) {
+    throw new Error("Destination must not contain whitespace or quotes");
+  }
+  // Hostnames and b32/b33 addresses have dots; base64 destinations do not.
+  if (destination.includes(".")) return destination;
+  return addBase64Padding(destination);
+}
+
+function isBase64Destination(value: string): boolean {
+  if (!/^[A-Za-z0-9\-~=]+$/.test(value)) return false;
+  try {
+    const padded = addBase64Padding(value);
+    const buffer = stringDestinationToBuffer(padded);
+    if (buffer.byteLength < 387) return false;
+    const destination = new Destination(buffer);
+    return destination.byteLength === buffer.byteLength;
+  } catch {
+    return false;
+  }
+}
+
 function isVersionAtLeast(
   version: string,
   major: number,
@@ -80,9 +105,16 @@ export function extractSigningPrivateKey(
 
 type SessionType = "STREAM" | "DATAGRAM" | "RAW";
 
-const cachedLookups = new QuickLRU<string, string>({
+const LOOKUP_CACHE_TTL_MS = 5 * 60 * 1000;
+const cachedLookups = new QuickLRU<string, { value: string; expiresAt: number }>({
   maxSize: 1000,
 });
+
+type PendingLookup = {
+  resolve: (value: string) => void;
+  reject: (error: Error) => void;
+  timer: NodeJS.Timeout;
+};
 
 abstract class BaseSamSocket extends EventEmitter {
   protected hasStream = false;
@@ -96,6 +128,7 @@ abstract class BaseSamSocket extends EventEmitter {
   private resolveHello?: () => void;
   private rejectHello?: (error: Error) => void;
   private readBuffer: Buffer = Buffer.alloc(0);
+  private pendingLookups = new Map<string, Set<PendingLookup>>();
 
   constructor(
     { host, port }: { host: string; port: number } = {
@@ -164,35 +197,110 @@ abstract class BaseSamSocket extends EventEmitter {
     this.socket.write(Buffer.from("HELLO VERSION MIN=3.1 MAX=3.3\n"));
   }
 
-  public async performNameLookup(name: string): Promise<string> {
-    if (name.length > 387) {
+  public async performNameLookup(
+    name: string,
+    timeoutMs = 50_000,
+  ): Promise<string> {
+    if (typeof name !== "string" || name.length === 0) {
+      throw new Error("Lookup name must be a non-empty string");
+    }
+    if (/[\s"\\]/.test(name)) {
+      throw new Error("Lookup name must not contain whitespace or quotes");
+    }
+    if (isBase64Destination(name)) {
       return name;
     }
     await this.helloCompleted;
-    if (cachedLookups.has(name)) {
-      return cachedLookups.get(name)!;
+    if (name !== "ME") {
+      const cached = cachedLookups.get(name);
+      if (cached && cached.expiresAt > Date.now()) {
+        return cached.value;
+      }
+      if (cached) cachedLookups.delete(name);
     }
     return new Promise((resolve, reject) => {
-      const cleanup = () => {
-        this.off("nameLookupResult", onResult);
-        this.off("error", onError);
+      const pending: PendingLookup = {
+        resolve,
+        reject,
+        timer: setTimeout(() => {
+          this.removePendingLookup(name, pending);
+          reject(new Error(`NAMING LOOKUP timed out for ${name}`));
+        }, timeoutMs),
       };
-      const onResult = (result: string) => {
-        cleanup();
-        if (result.length % 4 !== 0) {
-          result = addBase64Padding(result);
-        }
-        cachedLookups.set(name, result);
-        resolve(result);
-      };
-      const onError = (err: Error) => {
-        cleanup();
-        reject(err);
-      };
-      this.once("nameLookupResult", onResult);
-      this.once("error", onError);
+      let pendingForName = this.pendingLookups.get(name);
+      if (!pendingForName) {
+        pendingForName = new Set();
+        this.pendingLookups.set(name, pendingForName);
+      }
+      pendingForName.add(pending);
       this.socket.write(`NAMING LOOKUP NAME=${name}\n`);
     });
+  }
+
+  private removePendingLookup(name: string, pending: PendingLookup) {
+    const pendingForName = this.pendingLookups.get(name);
+    if (!pendingForName) return;
+    pendingForName.delete(pending);
+    if (pendingForName.size === 0) {
+      this.pendingLookups.delete(name);
+    }
+  }
+
+  private handleNamingReply(msg: {
+    args: {
+      RESULT: string;
+      NAME?: string;
+      VALUE?: string;
+      MESSAGE?: string;
+    };
+  }) {
+    const name = msg.args.NAME;
+    let pendingForName: Set<PendingLookup> | undefined;
+    let lookupKey = name;
+    if (name) {
+      pendingForName = this.pendingLookups.get(name);
+    } else if (this.pendingLookups.size === 1) {
+      lookupKey = this.pendingLookups.keys().next().value;
+      if (lookupKey) pendingForName = this.pendingLookups.get(lookupKey);
+    }
+    if (!pendingForName || !lookupKey) {
+      if (msg.args.RESULT === "OK") {
+        this.emit("nameLookupResult", msg.args.VALUE);
+      } else {
+        this.emitError(
+          new Error(msg.args.MESSAGE ?? msg.args.RESULT ?? "LOOKUP_FAILED"),
+        );
+      }
+      return;
+    }
+    this.pendingLookups.delete(lookupKey);
+    for (const pending of pendingForName) {
+      clearTimeout(pending.timer);
+      if (msg.args.RESULT === "OK" && msg.args.VALUE !== undefined) {
+        let value = msg.args.VALUE;
+        if (value.length % 4 !== 0) {
+          value = addBase64Padding(value);
+        }
+        if (lookupKey !== "ME") {
+          cachedLookups.set(lookupKey, {
+            value,
+            expiresAt: Date.now() + LOOKUP_CACHE_TTL_MS,
+          });
+        }
+        pending.resolve(value);
+      } else {
+        pending.reject(
+          new Error(msg.args.MESSAGE ?? msg.args.RESULT ?? "LOOKUP_FAILED"),
+        );
+      }
+    }
+    if (msg.args.RESULT === "OK") {
+      this.emit("nameLookupResult", msg.args.VALUE);
+    } else {
+      this.emitError(
+        new Error(msg.args.MESSAGE ?? msg.args.RESULT ?? "LOOKUP_FAILED"),
+      );
+    }
   }
 
   private processIncoming(data: Buffer) {
@@ -275,12 +383,9 @@ abstract class BaseSamSocket extends EventEmitter {
         );
       }
     } else if (msg.type === SamReplies.REPLY_NAMING) {
-      if (msg.args.RESULT === "OK") {
-        this.emit("nameLookupResult", msg.args.VALUE);
-      } else {
-        const message = msg.args.MESSAGE ?? msg.args.RESULT;
-        this.emitError(new Error(message));
-      }
+      this.handleNamingReply(
+        msg as Parameters<BaseSamSocket["handleNamingReply"]>[0],
+      );
     } else if (msg.type === SamReplies.REPLY_QUIT) {
       if (msg.args.RESULT === "OK") {
         this.socket.destroy();
@@ -933,11 +1038,8 @@ export class PrimarySession {
     return subsession as InstanceType<(typeof SessionMap)[T]>;
   }
 
-  public async nameLookup(name: string): Promise<string> {
-    if (name.length > 387) {
-      return name;
-    }
-    return this.controlSocket.performNameLookup(name);
+  public async nameLookup(name: string, timeoutMs?: number): Promise<string> {
+    return this.controlSocket.performNameLookup(name, timeoutMs);
   }
 
   public close() {

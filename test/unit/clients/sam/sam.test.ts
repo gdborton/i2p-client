@@ -4,6 +4,10 @@ import {
   StreamAcceptSocket,
   type RepliableDatagramEvent,
 } from "../../../../src/clients/sam/sam";
+import {
+  generateLocalDestination,
+  SIGNING_PUBLIC_KEY_TYPE,
+} from "../../../../src/protocol/Destination";
 import { FakeSamServer } from "../../../helpers/fake-sam-server";
 
 const withTimeout = <T>(promise: Promise<T>, timeoutMs = 500): Promise<T> => {
@@ -242,6 +246,109 @@ describe("SAM client with fake server", () => {
       const result = await withTimeout(dataPromise);
       expect(result.toString()).toBe("hello");
       expect(acceptedSocket?.getDestination()).toBe("DEST");
+    });
+  });
+
+  describe("name lookup", () => {
+    it("resolves concurrent lookups using the NAME field", async () => {
+      const sam = await startServer();
+      const primary = makePrimary(sam);
+      const lookupCommands: (typeof sam.commands)[number][] = [];
+      sam.namingLookupHandler = (command, s) => {
+        lookupCommands.push(command);
+        if (lookupCommands.length < 2) return;
+        const a = lookupCommands.find(
+          (cmd) => cmd.args.NAME === "a.i2p",
+        )!;
+        const b = lookupCommands.find(
+          (cmd) => cmd.args.NAME === "b.i2p",
+        )!;
+        // Respond out of order to verify correlation by NAME.
+        s.respondToCommand(
+          b,
+          "NAMING REPLY RESULT=OK NAME=b.i2p VALUE=BBBB\n",
+        );
+        s.respondToCommand(
+          a,
+          "NAMING REPLY RESULT=OK NAME=a.i2p VALUE=AAAA\n",
+        );
+      };
+
+      const aPromise = primary.nameLookup("a.i2p");
+      const bPromise = primary.nameLookup("b.i2p");
+      expect(await withTimeout(aPromise)).toBe("AAAA");
+      expect(await withTimeout(bPromise)).toBe("BBBB");
+    });
+
+    it("times out lookups that never receive a reply", async () => {
+      const sam = await startServer();
+      const primary = makePrimary(sam);
+      sam.namingLookupHandler = () => {};
+
+      await expect(
+        withTimeout(primary.nameLookup("slow.i2p", 50), 200),
+      ).rejects.toThrow(/NAMING LOOKUP timed out/i);
+    });
+
+    it("returns a full base64 destination without a lookup", async () => {
+      const sam = await startServer();
+      const primary = makePrimary(sam);
+      const { destination } = generateLocalDestination(
+        SIGNING_PUBLIC_KEY_TYPE.EdDSA_SHA512_Ed25519,
+      );
+
+      const result = await withTimeout(
+        primary.nameLookup(destination.string),
+      );
+      expect(result).toBe(destination.string);
+      expect(
+        sam.commands.some((cmd) => cmd.name === "NAMING LOOKUP"),
+      ).toBe(false);
+    });
+
+    it("rejects names containing whitespace", async () => {
+      const sam = await startServer();
+      const primary = makePrimary(sam);
+
+      await expect(
+        withTimeout(primary.nameLookup("bad name.i2p")),
+      ).rejects.toThrow(/whitespace|invalid/i);
+    });
+
+    it("surfaces KEY_NOT_FOUND when MESSAGE is omitted", async () => {
+      const sam = await startServer();
+      const primary = makePrimary(sam);
+      sam.namingLookupHandler = (command, s) => {
+        s.respondToCommand(
+          command,
+          `NAMING REPLY RESULT=KEY_NOT_FOUND NAME=${command.args.NAME}\n`,
+        );
+      };
+
+      await expect(
+        withTimeout(primary.nameLookup("missing.i2p")),
+      ).rejects.toThrow(/KEY_NOT_FOUND/);
+    });
+
+    it("caches successful lookups", async () => {
+      const sam = await startServer();
+      const primary = makePrimary(sam);
+      let lookupCount = 0;
+      sam.namingLookupHandler = (command, s) => {
+        lookupCount++;
+        s.respondToCommand(
+          command,
+          `NAMING REPLY RESULT=OK NAME=${command.args.NAME} VALUE=AAAA\n`,
+        );
+      };
+
+      expect(await withTimeout(primary.nameLookup("cached.i2p"))).toBe(
+        "AAAA",
+      );
+      expect(await withTimeout(primary.nameLookup("cached.i2p"))).toBe(
+        "AAAA",
+      );
+      expect(lookupCount).toBe(1);
     });
   });
 

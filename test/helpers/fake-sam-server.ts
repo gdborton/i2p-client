@@ -289,6 +289,17 @@ export class FakeSamServer extends EventEmitter {
     connection.socket.write(data);
   }
 
+  public respondToCommand(
+    command: ParsedSamCommand,
+    data: string | Buffer,
+  ): void {
+    const connection = this.connections.get(command.connectionId);
+    if (!connection) {
+      throw new Error(`Connection ${command.connectionId} is no longer open`);
+    }
+    this.writeToConnection(connection, data);
+  }
+
   public completeStreamConnect(
     connection: FakeSamConnection,
     rawReply: string | Buffer = "STREAM STATUS RESULT=OK\n",
