@@ -1,9 +1,11 @@
 import { afterEach, describe, expect, it } from "vitest";
+import { Readable } from "node:stream";
 import {
   extractSigningPrivateKey,
   generateDestination,
   PrimarySession,
   StreamAcceptSocket,
+  StreamSocket,
   type RepliableDatagramEvent,
 } from "../../../../src/clients/sam/sam";
 import {
@@ -1013,6 +1015,109 @@ describe("SAM client with fake server", () => {
       ).rejects.toThrow(/invalid destination/i);
       expect(
         sam.commands.some((cmd) => cmd.name === "STREAM CONNECT"),
+      ).toBe(false);
+    });
+  });
+
+  describe("stream Duplex behavior", () => {
+    it("queues writes made before STREAM STATUS and flushes them after ready", async () => {
+      const sam = await startServer();
+      const stream = new StreamSocket({
+        host: sam.host,
+        port: sam.port,
+        fromPort: 0,
+        toPort: 0,
+        destination: "example.i2p",
+        sessionId: "direct-connect",
+      });
+      const streamReady = new Promise<void>((resolve) => {
+        stream.once("stream", () => resolve());
+      });
+      const writeCallback = new Promise<void>((resolve, reject) => {
+        stream.write(Buffer.from("early"), (error?: Error | null) => {
+          if (error) reject(error);
+          else resolve();
+        });
+      });
+
+      await withTimeout(streamReady);
+      await withTimeout(writeCallback);
+      const data = await withTimeout(
+        sam.waitForStreamData((_id, chunk) => chunk.toString() === "early"),
+      );
+      expect(data.toString()).toBe("early");
+      stream.destroy();
+    });
+
+    it("supports pipe() with backpressure-compatible writes", async () => {
+      const sam = await startServer();
+      const streamSession = await withTimeout(
+        makePrimary(sam).getOrCreateSubsession("app", "STREAM"),
+      );
+      const stream = await withTimeout(
+        streamSession.createStream({
+          destination: "example.i2p",
+          fromPort: 0,
+          toPort: 0,
+        }),
+      );
+      const dataPromise = sam.waitForStreamData((_id, chunk) =>
+        chunk.toString().includes("helloworld"),
+      );
+      Readable.from(["hello", "world"]).pipe(stream);
+      const data = await withTimeout(dataPromise);
+      expect(data.toString()).toBe("helloworld");
+      stream.destroy();
+    });
+
+    it("supports async iteration over accepted stream data", async () => {
+      const sam = await startServer();
+      const accept = new StreamAcceptSocket({
+        host: sam.host,
+        port: sam.port,
+        sessionId: "async-iter",
+        fromPort: 0,
+      });
+      sockets.push(accept);
+      const pending = await sam.waitForPendingAccept("async-iter");
+      sam.writeToConnection(
+        pending.connection,
+        "DEST FROM_PORT=0 TO_PORT=0\nhello",
+      );
+      pending.connection.socket.end();
+
+      const chunks: Buffer[] = [];
+      for await (const chunk of accept) {
+        chunks.push(Buffer.from(chunk));
+      }
+      expect(Buffer.concat(chunks).toString()).toBe("hello");
+    });
+
+    it("end() flushes queued writes before closing and never sends QUIT", async () => {
+      const sam = await startServer();
+      sam.onStreamConnect = (connection, _command, s) => {
+        // Delay status so end()/write happen before stream is ready.
+        setTimeout(() => s.completeStreamConnect(connection), 10);
+      };
+      const stream = new StreamSocket({
+        host: sam.host,
+        port: sam.port,
+        fromPort: 0,
+        toPort: 0,
+        destination: "example.i2p",
+        sessionId: "end-test",
+      });
+      const dataPromise = sam.waitForStreamData((_id, chunk) =>
+        chunk.toString().includes("bye"),
+      );
+      stream.write(Buffer.from("bye"));
+      stream.end();
+
+      const data = await withTimeout(dataPromise);
+      expect(data.toString()).toBe("bye");
+      await sleep(30);
+      expect(
+        sam.streamData.some((entry) => entry.data.toString().includes("QUIT")),
       ).toBe(false);
     });
   });

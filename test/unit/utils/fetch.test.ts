@@ -129,8 +129,10 @@ describe("createFetch with fake SAM server", () => {
       fetchFn("http://example.i2p/close-delimited"),
     );
     expect(await response.text()).toBe("hello");
-    const requestData = Buffer.concat(
-      sam.streamData.map((entry) => entry.data),
+    const requestData = (
+      await sam.waitForStreamData((_id, data) =>
+        data.toString().includes("/close-delimited"),
+      )
     ).toString();
     expect(requestData).toContain("Connection: close");
   });

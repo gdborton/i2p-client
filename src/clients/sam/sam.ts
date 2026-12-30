@@ -3,6 +3,7 @@ import { randomBytes } from "node:crypto";
 import { Socket } from "node:net";
 import dgram from "node:dgram";
 import { connect as tlsConnect, type ConnectionOptions } from "node:tls";
+import { Duplex } from "node:stream";
 
 // @ts-expect-error
 import split2 from "split2";
@@ -35,6 +36,44 @@ export type SamConnectionOptions = {
   password?: string;
   tls?: boolean | ConnectionOptions;
 };
+
+function validateAuthOptions(user?: string, password?: string) {
+  if (
+    (user === undefined && password !== undefined) ||
+    (user !== undefined && password === undefined)
+  ) {
+    throw new Error("SAM USER and PASSWORD must both be provided");
+  }
+}
+
+function createSamSocket({
+  host,
+  port,
+  user,
+  password,
+  tls,
+}: {
+  host: string;
+  port: number;
+} & SamConnectionOptions): Socket {
+  validateAuthOptions(user, password);
+  if (tls) {
+    return tlsConnect({
+      host,
+      port,
+      ...(typeof tls === "object" ? tls : {}),
+    });
+  }
+  return new Socket();
+}
+
+function buildHelloLine(user?: string, password?: string): string {
+  let hello = "HELLO VERSION MIN=3.1 MAX=3.3";
+  if (user !== undefined && password !== undefined) {
+    hello += ` USER="${escapeSamValue(user)}" PASSWORD="${escapeSamValue(password)}"`;
+  }
+  return hello;
+}
 
 function normalizeDestination(destination: string): string {
   if (typeof destination !== "string" || destination.length === 0) {
@@ -180,7 +219,6 @@ abstract class BaseSamSocket extends EventEmitter {
   static type: string;
   private user?: string;
   private password?: string;
-  private tls?: boolean | ConnectionOptions;
   private resolveHello?: () => void;
   private rejectHello?: (error: Error) => void;
   private readBuffer: Buffer = Buffer.alloc(0);
@@ -203,24 +241,13 @@ abstract class BaseSamSocket extends EventEmitter {
     },
   ) {
     super();
-    if (
-      (user === undefined && password !== undefined) ||
-      (user !== undefined && password === undefined)
-    ) {
-      throw new Error("SAM USER and PASSWORD must both be provided");
-    }
+    validateAuthOptions(user, password);
     this.host = host;
     this.port = port;
     this.user = user;
     this.password = password;
-    this.tls = tls;
     this.hasStream = false;
-    if (tls) {
-      const tlsOptions = typeof tls === "object" ? tls : {};
-      this.socket = tlsConnect({ host, port, ...tlsOptions });
-    } else {
-      this.socket = new Socket();
-    }
+    this.socket = createSamSocket({ host, port, user, password, tls });
     this.helloCompleted = new Promise<void>((resolve, reject) => {
       this.resolveHello = resolve;
       this.rejectHello = reject;
@@ -279,11 +306,11 @@ abstract class BaseSamSocket extends EventEmitter {
   }
 
   private sendHello() {
-    let hello = "HELLO VERSION MIN=3.1 MAX=3.3";
-    if (this.user !== undefined && this.password !== undefined) {
-      hello += ` USER="${escapeSamValue(this.user)}" PASSWORD="${escapeSamValue(this.password)}"`;
-    }
-    this.socket.write(Buffer.from(`${hello}\n`));
+    this.socket.write(
+      Buffer.from(
+        `${buildHelloLine(this.user, this.password)}\n`,
+      ),
+    );
   }
 
   private lookupCacheKey(name: string): string {
@@ -838,7 +865,282 @@ class ControlSocket extends BaseSamSocket {
   }
 }
 
-export class StreamAcceptSocket extends BaseSamSocket {
+abstract class SamStream extends Duplex {
+  protected host: string;
+  protected port: number;
+  protected socket: Socket;
+  protected helloCompleted: Promise<void>;
+  protected isHelloCompleted = false;
+  protected negotiatedVersion: string | undefined;
+  protected streamReady = false;
+  private resolveHello?: () => void;
+  private rejectHello?: (error: Error) => void;
+  private readBuffer: Buffer = Buffer.alloc(0);
+  private pendingWrite:
+    | {
+        chunk: Buffer;
+        callback: (error?: Error | null) => void;
+      }
+    | undefined;
+  private streamEventEmitted = false;
+
+  constructor({
+    host,
+    port,
+    user,
+    password,
+    tls,
+  }: {
+    host: string;
+    port: number;
+  } & SamConnectionOptions) {
+    super({
+      allowHalfOpen: false,
+      readableObjectMode: false,
+      writableObjectMode: false,
+    });
+    this.host = host;
+    this.port = port;
+    this.helloCompleted = new Promise<void>((resolve, reject) => {
+      this.resolveHello = resolve;
+      this.rejectHello = reject;
+    });
+    void this.helloCompleted.catch(() => {});
+    this.socket = createSamSocket({ host, port, user, password, tls });
+    this.socket.on("data", (data) => this.handleSocketData(data));
+    this.socket.on("error", (err) => this.handleSocketError(err));
+    this.socket.on("end", () => this.handleSocketEnd());
+    this.socket.on("close", () => this.handleSocketClose());
+    if (tls) {
+      this.socket.once("secureConnect", () => this.sendHello(user, password));
+    } else {
+      this.socket.once("connect", () => this.sendHello(user, password));
+      this.socket.connect({ port, host });
+    }
+  }
+
+  private sendHello(user?: string, password?: string) {
+    if (this.destroyed) return;
+    this.socket.write(`${buildHelloLine(user, password)}\n`);
+  }
+
+  private completeHello() {
+    if (this.isHelloCompleted) return;
+    this.isHelloCompleted = true;
+    this.resolveHello?.();
+  }
+
+  private failHello(error: Error) {
+    if (this.isHelloCompleted) return;
+    this.isHelloCompleted = true;
+    this.rejectHello?.(error);
+  }
+
+  protected abstract getPrematureCloseError(): Error;
+
+  protected handleSocketError(error: Error) {
+    this.failHello(error);
+    if (!this.destroyed) this.destroy(error);
+  }
+
+  private handleSocketEnd() {
+    if (this.streamReady && !this.destroyed) {
+      this.push(null);
+    }
+  }
+
+  private handleSocketClose() {
+    if (this.destroyed) return;
+    if (!this.streamReady) {
+      const error = this.getPrematureCloseError();
+      this.failHello(error);
+      this.destroy(error);
+      return;
+    }
+    this.push(null);
+    this.destroy();
+  }
+
+  private handleSocketData(data: Buffer) {
+    if (this.streamReady) {
+      const ok = this.push(data);
+      if (!ok) this.socket.pause();
+      return;
+    }
+    this.readBuffer =
+      this.readBuffer.length > 0
+        ? Buffer.concat([this.readBuffer, data])
+        : Buffer.from(data);
+    while (true) {
+      const newlineIndex = this.readBuffer.indexOf(0x0a);
+      if (newlineIndex === -1) return;
+      const line = this.readBuffer
+        .subarray(0, newlineIndex)
+        .toString("utf8")
+        .replace(/\r$/, "");
+      this.readBuffer = this.readBuffer.subarray(newlineIndex + 1);
+      if (line.length > 0) {
+        this.handleLine(line);
+      }
+      if (this.destroyed) return;
+      if (this.streamReady) {
+        const remainder = this.readBuffer;
+        this.readBuffer = Buffer.alloc(0);
+        if (remainder.length > 0) {
+          const ok = this.push(remainder);
+          if (!ok) this.socket.pause();
+        }
+        if (!this.streamEventEmitted) {
+          this.streamEventEmitted = true;
+          this.emit("stream");
+        }
+        const pending = this.pendingWrite;
+        this.pendingWrite = undefined;
+        if (pending) {
+          this.writeToSocket(pending.chunk, pending.callback);
+        }
+        return;
+      }
+    }
+  }
+
+  protected markStreamReady() {
+    this.streamReady = true;
+  }
+
+  protected handleLine(line: string) {
+    let msg: ReturnType<typeof parseMessage>;
+    try {
+      msg = parseMessage(line);
+    } catch (error) {
+      this.destroy(error as Error);
+      return;
+    }
+    if (msg.type === SamReplies.REPLY_HELLO) {
+      if (msg.args.RESULT === "OK") {
+        this.negotiatedVersion = (msg.args as { VERSION?: string }).VERSION;
+        this.completeHello();
+      } else {
+        const message =
+          "MESSAGE" in msg.args && msg.args.MESSAGE
+            ? ` (${msg.args.MESSAGE})`
+            : "";
+        const error = new Error(
+          `SAM HELLO failed: ${msg.args.RESULT}${message}`,
+        );
+        this.failHello(error);
+        this.destroy(error);
+      }
+    } else if (msg.type === SamReplies.REPLY_STREAM) {
+      if (msg.args.RESULT === "OK") {
+        this.markStreamReady();
+      } else {
+        const message =
+          "MESSAGE" in msg.args && msg.args.MESSAGE
+            ? ` (${msg.args.MESSAGE})`
+            : "";
+        this.destroy(
+          new Error(`${SamReplies.REPLY_STREAM}: ${msg.args.RESULT}${message}`),
+        );
+      }
+    } else if (msg.type === SamReplies.PING) {
+      if (!this.socket.destroyed) {
+        this.socket.write(
+          `PONG${msg.args.REMAINDER ? ` ${msg.args.REMAINDER}` : ""}\n`,
+        );
+      }
+    }
+  }
+
+  private writeToSocket(
+    chunk: Buffer,
+    callback: (error?: Error | null) => void,
+  ) {
+    if (this.destroyed || this.socket.destroyed) {
+      callback(new Error("SAM stream is closed"));
+      return;
+    }
+    let finished = false;
+    const finish = (error?: Error | null) => {
+      if (finished) return;
+      finished = true;
+      this.socket.off("drain", onDrain);
+      this.socket.off("close", onClose);
+      this.socket.off("error", onError);
+      callback(error ?? null);
+    };
+    const onDrain = () => finish();
+    const onClose = () => finish(new Error("SAM stream closed during write"));
+    const onError = (error: Error) => finish(error);
+    let ok: boolean;
+    try {
+      ok = this.socket.write(chunk);
+    } catch (error) {
+      finish(error as Error);
+      return;
+    }
+    if (ok) {
+      finish();
+      return;
+    }
+    this.socket.once("drain", onDrain);
+    this.socket.once("close", onClose);
+    this.socket.once("error", onError);
+  }
+
+  _read(_size: number) {
+    if (this.streamReady) {
+      this.socket.resume();
+    }
+  }
+
+  _write(
+    chunk: Buffer,
+    encoding: BufferEncoding,
+    callback: (error?: Error | null) => void,
+  ) {
+    if (this.destroyed) {
+      callback(new Error("SAM stream is destroyed"));
+      return;
+    }
+    const buffer = Buffer.isBuffer(chunk)
+      ? chunk
+      : Buffer.from(chunk, encoding);
+    if (!this.streamReady) {
+      if (this.pendingWrite) {
+        callback(new Error("Concurrent SAM stream write before ready"));
+        return;
+      }
+      this.pendingWrite = { chunk: buffer, callback };
+      return;
+    }
+    this.writeToSocket(buffer, callback);
+  }
+
+  _final(callback: (error?: Error | null) => void) {
+    if (!this.socket.destroyed) {
+      this.socket.end();
+    }
+    callback();
+  }
+
+  _destroy(error: Error | null, callback: (error?: Error | null) => void) {
+    if (!this.isHelloCompleted) {
+      this.failHello(error ?? new Error("SAM stream destroyed"));
+    }
+    if (this.pendingWrite) {
+      const pending = this.pendingWrite;
+      this.pendingWrite = undefined;
+      pending.callback(error ?? new Error("SAM stream destroyed"));
+    }
+    if (!this.socket.destroyed) {
+      this.socket.destroy();
+    }
+    callback(error);
+  }
+}
+
+export class StreamAcceptSocket extends SamStream {
   static type = "STREAM_ACCEPT";
   private destination: string = "";
   private expectingDestination = false;
@@ -861,9 +1163,15 @@ export class StreamAcceptSocket extends BaseSamSocket {
     this.fromPort = fromPort || 0;
     this.helloCompleted
       .then(() => {
-        this.socket.write(`STREAM ACCEPT ID=${sessionId}\n`);
+        if (!this.destroyed) {
+          this.socket.write(`STREAM ACCEPT ID=${sessionId}\n`);
+        }
       })
       .catch(() => {});
+  }
+
+  protected getPrematureCloseError() {
+    return new Error("SAM connection closed before STREAM ACCEPT completed");
   }
 
   private handleDestinationLine(line: string) {
@@ -885,16 +1193,13 @@ export class StreamAcceptSocket extends BaseSamSocket {
       toPort !== 0 &&
       toPort !== this.fromPort
     ) {
-      // Not for this port; close the pending accept socket so the accept loop
-      // can retry.
       this.expectingDestination = false;
-      this.socket.destroy();
+      this.destroy();
       return;
     }
     this.destination = parts[0];
     this.expectingDestination = false;
-    this.hasStream = true;
-    this.emit("stream");
+    this.markStreamReady();
   }
 
   protected handleLine(line: string) {
@@ -907,7 +1212,13 @@ export class StreamAcceptSocket extends BaseSamSocket {
       this.handleDestinationLine(line);
       return;
     }
-    const msg = parseMessage(line);
+    let msg: ReturnType<typeof parseMessage>;
+    try {
+      msg = parseMessage(line);
+    } catch (error) {
+      this.destroy(error as Error);
+      return;
+    }
     if (msg.type === SamReplies.REPLY_STREAM && msg.args.RESULT === "OK") {
       this.expectingDestination = true;
       return;
@@ -918,21 +1229,9 @@ export class StreamAcceptSocket extends BaseSamSocket {
   getDestination(): string {
     return this.destination;
   }
-
-  async write(...args: Parameters<Socket["write"]>) {
-    await this.helloCompleted;
-    this.socket.write.apply(this.socket, args);
-  }
-
-  async end(data?: string | Buffer) {
-    if (data !== undefined) {
-      await this.write(data);
-    }
-    this.destroy();
-  }
 }
 
-export class StreamSocket extends BaseSamSocket {
+export class StreamSocket extends SamStream {
   static type = "STREAM";
   constructor({
     host,
@@ -956,22 +1255,19 @@ export class StreamSocket extends BaseSamSocket {
     super({ host, port, user, password, tls });
     this.helloCompleted
       .then(() => {
-        this.socket.write(
-          `STREAM CONNECT ID=${sessionId} DESTINATION=${normalizedDestination} FROM_PORT=${fromPort} TO_PORT=${toPort}\n`,
-        );
+        if (!this.destroyed) {
+          this.socket.write(
+            `STREAM CONNECT ID=${sessionId} DESTINATION=${normalizedDestination} FROM_PORT=${fromPort} TO_PORT=${toPort}\n`,
+          );
+        }
       })
       .catch(() => {});
   }
-  async write(...args: Parameters<Socket["write"]>) {
-    await this.helloCompleted;
-    this.socket.write.apply(this.socket, args);
-  }
 
-  async end(data?: string | Buffer) {
-    if (data !== undefined) {
-      await this.write(data);
-    }
-    this.destroy();
+  protected getPrematureCloseError() {
+    return new Error(
+      "SAM stream connection closed before STREAM STATUS",
+    );
   }
 }
 

@@ -177,7 +177,23 @@ export const createFetch = async (opts: {
           });
           currentStream.on("error", (error: Error) => fail(error));
           currentStream.on("close", finishOnClose);
-          await currentStream.write(content);
+          await new Promise<void>((resolveWrite, rejectWrite) => {
+            let writeDone = false;
+            const onWriteError = (error: Error) => {
+              if (writeDone) return;
+              writeDone = true;
+              currentStream.off("error", onWriteError);
+              rejectWrite(error);
+            };
+            currentStream.once("error", onWriteError);
+            currentStream.write(content, (error?: Error | null) => {
+              if (writeDone) return;
+              writeDone = true;
+              currentStream.off("error", onWriteError);
+              if (error) rejectWrite(error);
+              else resolveWrite();
+            });
+          });
         } catch (error) {
           fail(error as Error);
         }
