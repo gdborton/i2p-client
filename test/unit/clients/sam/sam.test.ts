@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import {
   extractSigningPrivateKey,
+  generateDestination,
   PrimarySession,
   StreamAcceptSocket,
   type RepliableDatagramEvent,
@@ -248,6 +249,88 @@ describe("SAM client with fake server", () => {
       const result = await withTimeout(dataPromise);
       expect(result.toString()).toBe("hello");
       expect(acceptedSocket?.getDestination()).toBe("DEST");
+    });
+  });
+
+  describe("generateDestination", () => {
+    const makeDestinationReply = () => {
+      const { destination, privateSigningKey } = generateLocalDestination(
+        SIGNING_PUBLIC_KEY_TYPE.EdDSA_SHA512_Ed25519,
+      );
+      const privateKey = bufferDestinationToString(
+        Buffer.concat([
+          destination.buffer,
+          Buffer.alloc(256),
+          Buffer.from(privateSigningKey),
+        ]),
+      );
+      return { destination, privateSigningKey, privateKey };
+    };
+
+    it("parses a valid DEST REPLY", async () => {
+      const sam = await startServer();
+      const { destination, privateSigningKey, privateKey } =
+        makeDestinationReply();
+      sam.destGenerateHandler = (connection, _command, s) => {
+        s.writeToConnection(
+          connection,
+          `DEST REPLY PUB=${destination.string} PRIV=${privateKey}\n`,
+        );
+      };
+
+      const result = await withTimeout(
+        generateDestination({ host: sam.host, port: sam.port }),
+      );
+      expect(result.public).toBe(destination.string);
+      expect(result.private).toBe(privateKey);
+      expect(result.address).toBe(`${destination.b32}.b32.i2p`);
+      expect(result.signingPrivateKey.equals(Buffer.from(privateSigningKey))).toBe(
+        true,
+      );
+    });
+
+    it("rejects when the connection closes after HELLO", async () => {
+      const sam = await startServer();
+      sam.destGenerateHandler = (connection) => {
+        connection.socket.end();
+      };
+
+      await expect(
+        withTimeout(
+          generateDestination({ host: sam.host, port: sam.port }),
+          300,
+        ),
+      ).rejects.toThrow(/closed/i);
+    });
+
+    it("rejects after the configured timeout", async () => {
+      const sam = await startServer();
+      sam.destGenerateHandler = () => {};
+
+      await expect(
+        withTimeout(
+          generateDestination({
+            host: sam.host,
+            port: sam.port,
+            timeoutMs: 50,
+          }),
+          400,
+        ),
+      ).rejects.toThrow(/timed out generating destination/i);
+    });
+
+    it("rejects invalid DEST REPLY key material instead of throwing", async () => {
+      const sam = await startServer();
+      sam.destGenerateHandler = (connection, _command, s) => {
+        s.writeToConnection(connection, "DEST REPLY PUB=invalid PRIV=invalid\n");
+      };
+
+      await expect(
+        withTimeout(
+          generateDestination({ host: sam.host, port: sam.port }),
+          300,
+        ),
+      ).rejects.toThrow(/too few bytes|invalid|destination/i);
     });
   });
 

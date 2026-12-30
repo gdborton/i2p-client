@@ -96,6 +96,14 @@ export class FakeSamServer extends EventEmitter {
       ) => void | Promise<void>)
     | undefined;
 
+  public destGenerateHandler:
+    | ((
+        connection: FakeSamConnection,
+        command: ParsedSamCommand,
+        server: FakeSamServer,
+      ) => void | Promise<void>)
+    | undefined;
+
   public commands: ParsedSamCommand[] = [];
   public datagrams: Buffer[] = [];
   public streamData: { connectionId: number; data: Buffer }[] = [];
@@ -265,6 +273,16 @@ export class FakeSamServer extends EventEmitter {
           respond(
             `NAMING REPLY RESULT=KEY_NOT_FOUND NAME=${command.args.NAME ?? ""} MESSAGE="not found"\n`,
           );
+        }
+        return;
+      }
+      case "DEST GENERATE": {
+        if (this.destGenerateHandler) {
+          void Promise.resolve(
+            this.destGenerateHandler(connection, command, this),
+          ).catch((err) => this.emit("handlerError", err));
+        } else {
+          respond("DEST REPLY PUB=invalid PRIV=invalid\n");
         }
         return;
       }

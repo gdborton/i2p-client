@@ -1059,74 +1059,122 @@ export const generateDestination = async (
   options: {
     host?: string;
     port?: number;
+    timeoutMs?: number;
   } = {},
 ): Promise<DestinationConfig> => {
-  const { host = "127.0.0.1", port = 7656 } = options;
+  const { host = "127.0.0.1", port = 7656, timeoutMs = 10_000 } = options;
 
   return new Promise((resolve, reject) => {
     const socket = new Socket();
-    let helloDone = false;
+    let done = false;
+    let timer: NodeJS.Timeout | undefined;
 
-    const cleanup = () => {
+    const finish = (error?: Error, result?: DestinationConfig) => {
+      if (done) return;
+      done = true;
+      if (timer) clearTimeout(timer);
       socket.removeAllListeners();
       socket.destroy();
+      if (error) reject(error);
+      else resolve(result!);
     };
 
-    socket.on("error", (err) => {
-      cleanup();
-      reject(err);
-    });
+    timer = setTimeout(() => {
+      finish(
+        new Error(
+          `Timed out generating destination after ${timeoutMs}ms`,
+        ),
+      );
+    }, timeoutMs);
+
+    socket.on("error", (err) => finish(err));
 
     socket.on("close", () => {
-      if (!helloDone) {
-        reject(new Error("Connection closed before destination was generated"));
+      if (!done) {
+        finish(
+          new Error("Connection closed before destination was generated"),
+        );
       }
     });
 
-    socket.pipe(split2()).on("data", (data: Buffer) => {
-      const message = data.toString().trim();
-      const firstSpaceIndex = message.indexOf(" ");
-      const secondSpaceIndex = message.indexOf(" ", firstSpaceIndex + 1);
-      const type = message.substring(0, secondSpaceIndex);
-
-      if (type === "HELLO REPLY") {
-        // Parse RESULT
-        if (message.includes("RESULT=OK")) {
-          helloDone = true;
-          socket.write("DEST GENERATE SIGNATURE_TYPE=7\n");
-        } else {
-          cleanup();
-          reject(new Error(`SAM handshake failed: ${message}`));
-        }
-      } else if (type === "DEST REPLY") {
-        // Parse PUB and PRIV from the message
-        const pubMatch = message.match(/PUB=([^\s]+)/);
-        const privMatch = message.match(/PRIV=([^\s]+)/);
-
-        if (pubMatch && privMatch) {
-          const publicKey = pubMatch[1];
-          const privateKey = privMatch[1];
-          const address = `${b64stringToB32String(publicKey)}.b32.i2p`;
+    const lineStream = socket.pipe(split2());
+    lineStream.on("error", (err: Error) => finish(err));
+    lineStream.on("data", (data: Buffer) => {
+      if (done) return;
+      try {
+        const message = data.toString().trim();
+        if (!message) return;
+        const msg = parseMessage(message);
+        if (msg.type === SamReplies.REPLY_HELLO) {
+          if (msg.args.RESULT === "OK") {
+            const version = (msg.args as { VERSION?: string }).VERSION;
+            if (version && !isVersionAtLeast(version, 3, 1)) {
+              finish(
+                new Error(
+                  `SAM bridge version ${version} does not support SIGNATURE_TYPE`,
+                ),
+              );
+              return;
+            }
+            socket.write("DEST GENERATE SIGNATURE_TYPE=7\n");
+          } else {
+            finish(
+              new Error(
+                `SAM handshake failed: ${msg.args.RESULT}${
+                  msg.args.MESSAGE ? ` (${msg.args.MESSAGE})` : ""
+                }`,
+              ),
+            );
+          }
+        } else if (msg.type === SamReplies.REPLY_DESTINATION) {
+          const args = msg.args as {
+            PUB?: string;
+            PRIV?: string;
+            RESULT?: string;
+            MESSAGE?: string;
+          };
+          if (args.RESULT && args.RESULT !== "OK") {
+            finish(
+              new Error(
+                `DEST GENERATE failed: ${args.RESULT}${
+                  args.MESSAGE ? ` (${args.MESSAGE})` : ""
+                }`,
+              ),
+            );
+            return;
+          }
+          if (!args.PUB || !args.PRIV) {
+            finish(
+              new Error(`Failed to parse destination reply: ${message}`),
+            );
+            return;
+          }
+          const publicKey = args.PUB;
+          const privateKey = args.PRIV;
           const signingPrivateKey = extractSigningPrivateKey(
             publicKey,
             privateKey,
           );
-          cleanup();
-          resolve({
+          const address = `${b64stringToB32String(publicKey)}.b32.i2p`;
+          finish(undefined, {
             address,
             public: publicKey,
             private: privateKey,
             signingPrivateKey,
           });
-        } else {
-          cleanup();
-          reject(new Error(`Failed to parse destination reply: ${message}`));
+        } else if (
+          "RESULT" in msg.args &&
+          (msg.args as { RESULT?: string }).RESULT !== "OK"
+        ) {
+          finish(new Error(`Unexpected SAM reply: ${message}`));
         }
+      } catch (error) {
+        finish(error as Error);
       }
     });
 
     socket.connect(port, host, () => {
-      socket.write("HELLO VERSION MIN=3.0 MAX=3.3\n");
+      socket.write("HELLO VERSION MIN=3.1 MAX=3.3\n");
     });
   });
 };
