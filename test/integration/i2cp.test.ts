@@ -1,4 +1,4 @@
-import { describe, it, beforeAll, afterEach, expect } from "vitest";
+import { describe, it, beforeAll, afterAll, expect } from "vitest";
 import { isTcpPortOpen, i2cpHost, i2cpPort, isI2pd } from "./test-utils";
 import { I2CPSession } from "../../src/clients/i2cp/i2cp";
 
@@ -45,7 +45,7 @@ describe.skipIf(!i2cpAvailable)(
       port2 = session2.connect(14);
     });
 
-    afterEach(() => {
+    afterAll(() => {
       session1?.close();
       session2?.close();
     });
