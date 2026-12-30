@@ -227,6 +227,37 @@ describe("SAM client with fake server", () => {
       expect(hello.line).toContain("HELLO VERSION");
     });
 
+    it("sends PING keepalive on the control socket and handles PONG", async () => {
+      const sam = await startServer();
+      const primary = new PrimarySession({
+        host: sam.host,
+        tcpPort: sam.port,
+        udpPort: sam.udpPort,
+        privateKey: "private",
+        keepaliveMs: 20,
+      });
+      sessions.push(primary);
+      await withTimeout(primary.getOrCreateSubsession("app", "STREAM"));
+      const ping = await withTimeout(
+        sam.waitForCommand((cmd) => cmd.name === "PING"),
+      );
+      expect(ping.line).toMatch(/^PING \d+$/);
+      await sleep(60);
+      const pingCount = sam.commands.filter(
+        (cmd) => cmd.name === "PING",
+      ).length;
+      expect(pingCount).toBeGreaterThanOrEqual(2);
+      primary.close();
+      await sleep(30);
+      const countAtClose = sam.commands.filter(
+        (cmd) => cmd.name === "PING",
+      ).length;
+      await sleep(60);
+      expect(
+        sam.commands.filter((cmd) => cmd.name === "PING").length,
+      ).toBe(countAtClose);
+    });
+
     it("uses STYLE=MASTER for maximum router compatibility", async () => {
       const sam = await startServer();
       const primary = makePrimary(sam);

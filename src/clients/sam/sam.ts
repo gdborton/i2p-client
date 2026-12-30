@@ -618,6 +618,7 @@ abstract class BaseSamSocket extends EventEmitter {
   }
 
   protected handleLine(line: string) {
+    if (line === "PONG" || line.startsWith("PONG ")) return;
     const msg = parseMessage(line);
     if (msg.type === SamReplies.REPLY_HELLO) {
       if (msg.args.RESULT === "OK") {
@@ -708,6 +709,7 @@ class ControlSocket extends BaseSamSocket {
   private sessionOptions: Record<string, string>;
   private sessionTimeoutMs: number;
   private commandQueue: Promise<void> = Promise.resolve();
+  private keepaliveTimer?: NodeJS.Timeout;
   static type = "CONTROL";
   constructor({
     host,
@@ -991,7 +993,27 @@ class ControlSocket extends BaseSamSocket {
     });
   }
 
+  public startKeepalive(intervalMs: number) {
+    this.stopKeepalive();
+    if (intervalMs <= 0) return;
+    this.keepaliveTimer = setInterval(() => {
+      if (!this.socket.destroyed) {
+        this.socket.write(`PING ${Date.now()}\n`);
+      }
+    }, intervalMs);
+    this.keepaliveTimer.unref?.();
+    this.once("close", () => this.stopKeepalive());
+  }
+
+  public stopKeepalive() {
+    if (this.keepaliveTimer) {
+      clearInterval(this.keepaliveTimer);
+      this.keepaliveTimer = undefined;
+    }
+  }
+
   public close() {
+    this.stopKeepalive();
     this.destroy();
   }
 }
@@ -1958,6 +1980,7 @@ export class PrimarySession {
     user,
     password,
     tls,
+    keepaliveMs,
   }: {
     host: string;
     tcpPort: number;
@@ -1965,6 +1988,7 @@ export class PrimarySession {
     privateKey: string;
     options?: Record<string, string>;
     timeoutMs?: number;
+    keepaliveMs?: number;
   } & SamConnectionOptions) {
     this.sessionId = randomBytes(4).readUInt32BE(0);
     this.udpPort = udpPort;
@@ -1988,6 +2012,9 @@ export class PrimarySession {
       password,
       tls,
     });
+    if (keepaliveMs !== undefined && keepaliveMs > 0) {
+      this.controlSocket.startKeepalive(keepaliveMs);
+    }
   }
 
   public async getOrCreateSubsession<T extends SessionType>(

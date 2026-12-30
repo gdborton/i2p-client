@@ -337,6 +337,11 @@ export class FakeSamServer extends EventEmitter {
         }
         return;
       }
+      case "PING": {
+        const text = command.line.trim().slice(4).trim();
+        respond(`PONG${text ? ` ${text}` : ""}\n`);
+        return;
+      }
       case "QUIT":
       case "STOP":
       case "EXIT": {
