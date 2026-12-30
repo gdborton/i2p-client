@@ -109,31 +109,18 @@ const I2CPBufferToString = (buffer: Buffer) => {
   return buffer.subarray(1, length + 1).toString("utf-8");
 };
 
-const stringToI2CPBuffer = (string: string | null) => {
+export const stringToI2CPBuffer = (string: string | null) => {
   if (string === null) {
     return Buffer.from([0]); // Write 0 length for null strings
-  } else {
-    const len = string.length;
-    if (len > 255) {
-      throw new Error(
-        `The I2P data spec limits strings to 255 bytes or less, but this is ${len} [${string}]`,
-      );
-    }
-
-    // Write the length as a single byte
-    const lengthBuffer = Buffer.alloc(1);
-    lengthBuffer.writeUInt8(len, 0); // 4 bytes for length
-    // convert lengthBuffer to a number
-    // const lengthBuffer = Buffer.from([len]);
-
-    // Write each character as a byte
-    const bytes = Buffer.alloc(len);
-    for (let i = 0; i < len; i++) {
-      bytes[i] = string.charCodeAt(i) & 0xff;
-    }
-
-    return Buffer.from([...lengthBuffer, ...bytes]);
   }
+  const bytes = Buffer.from(string, "utf8");
+  const len = bytes.byteLength;
+  if (len > 255) {
+    throw new Error(
+      `The I2P data spec limits strings to 255 bytes or less, but this is ${len} [${string}]`,
+    );
+  }
+  return Buffer.concat([Buffer.from([len]), bytes]);
 };
 
 const createMessageBuffer = (
