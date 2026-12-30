@@ -1,16 +1,27 @@
-import { describe, it, beforeAll, expect } from "vitest";
+import { describe, it, beforeAll, afterEach, expect } from "vitest";
 import {
   generateDestination,
+  PrimarySession,
   StreamAcceptSocket,
   type RepliableDatagramEvent,
 } from "../../src/clients/sam/sam";
-import { isTcpPortOpen, isUdpPortOpen } from "./test-utils";
+import {
+  isTcpPortOpen,
+  isUdpPortOpen,
+  samHost,
+  samTcpPort,
+  samUdpPort,
+  isI2pd,
+} from "./test-utils";
 
 const WAIT_FOR_DATAGRAM_TIMEOUT = 5_000;
-const samHost = "127.0.0.1";
-const samTcpPort = 7656;
-const samUdpPort = 7655;
 const samAvailable = await isTcpPortOpen(samTcpPort, samHost);
+const primaries: PrimarySession[] = [];
+const createPrimary = (options: ConstructorParameters<typeof PrimarySession>[0]) => {
+  const primary = new PrimarySession(options);
+  primaries.push(primary);
+  return primary;
+};
 
 describe.skipIf(!samAvailable)(
   "SAM",
@@ -22,14 +33,23 @@ describe.skipIf(!samAvailable)(
     beforeAll(async () => {
       // Check required ports
       const tcpOpen = await isTcpPortOpen(samTcpPort, samHost);
-      const udpOpen = await isUdpPortOpen(samUdpPort, samHost);
+      const udpOpen = isI2pd || (await isUdpPortOpen(samUdpPort, samHost));
       if (!tcpOpen)
         throw new Error(`SAM TCP port ${samTcpPort} not open on ${samHost}`);
       if (!udpOpen)
         throw new Error(`SAM UDP port ${samUdpPort} not open on ${samHost}`);
     });
 
-    describe("SAM integration: repliable datagrams", () => {
+    afterEach(async () => {
+      for (const primary of primaries.splice(0)) {
+        try {
+          primary.close();
+        } catch {}
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    });
+
+    describe.skipIf(isI2pd)("SAM integration: repliable datagrams", () => {
       it("should establish two destinations and exchange repliable datagrams", async () => {
         // Generate destinations
         const dest1 = await generateDestination({
@@ -42,14 +62,13 @@ describe.skipIf(!samAvailable)(
         });
 
         // Start primary sessions for each destination
-        const { PrimarySession } = await import("../../src/clients/sam/sam");
-        const primary1 = new PrimarySession({
+        const primary1 = createPrimary({
           host: samHost,
           tcpPort: samTcpPort,
           udpPort: samUdpPort, // use standard default UDP port
           privateKey: dest1.private,
         });
-        const primary2 = new PrimarySession({
+        const primary2 = createPrimary({
           host: samHost,
           tcpPort: samTcpPort,
           udpPort: samUdpPort, // use standard default UDP port
@@ -128,7 +147,7 @@ describe.skipIf(!samAvailable)(
       });
     });
 
-    describe("SAM integration: raw datagrams", () => {
+    describe.skipIf(isI2pd)("SAM integration: raw datagrams", () => {
       it("should establish two destinations and exchange raw datagrams", async () => {
         const dest1 = await generateDestination({
           host: samHost,
@@ -139,14 +158,13 @@ describe.skipIf(!samAvailable)(
           port: samTcpPort,
         });
 
-        const { PrimarySession } = await import("../../src/clients/sam/sam");
-        const primary1 = new PrimarySession({
+        const primary1 = createPrimary({
           host: samHost,
           tcpPort: samTcpPort,
           udpPort: samUdpPort,
           privateKey: dest1.private,
         });
-        const primary2 = new PrimarySession({
+        const primary2 = createPrimary({
           host: samHost,
           tcpPort: samTcpPort,
           udpPort: samUdpPort,
@@ -218,14 +236,13 @@ describe.skipIf(!samAvailable)(
           port: samTcpPort,
         });
 
-        const { PrimarySession } = await import("../../src/clients/sam/sam");
-        const primary1 = new PrimarySession({
+        const primary1 = createPrimary({
           host: samHost,
           tcpPort: samTcpPort,
           udpPort: 0, // not used for STREAM, but required by constructor
           privateKey: dest1.private,
         });
-        const primary2 = new PrimarySession({
+        const primary2 = createPrimary({
           host: samHost,
           tcpPort: samTcpPort,
           udpPort: 0, // not used for STREAM, but required by constructor
@@ -322,14 +339,13 @@ describe.skipIf(!samAvailable)(
           port: samTcpPort,
         });
 
-        const { PrimarySession } = await import("../../src/clients/sam/sam");
-        const primaryA = new PrimarySession({
+        const primaryA = createPrimary({
           host: samHost,
           tcpPort: samTcpPort,
           udpPort: 0,
           privateKey: destA.private,
         });
-        const primaryB = new PrimarySession({
+        const primaryB = createPrimary({
           host: samHost,
           tcpPort: samTcpPort,
           udpPort: 0,
@@ -402,7 +418,7 @@ describe.skipIf(!samAvailable)(
       });
     });
 
-    describe("SAM integration: repliable datagrams port filtering", () => {
+    describe.skipIf(isI2pd)("SAM integration: repliable datagrams port filtering", () => {
       it("should listen on port 13 and NOT get messages sent to port 14", async () => {
         const dest1 = await generateDestination({
           host: samHost,
@@ -413,14 +429,13 @@ describe.skipIf(!samAvailable)(
           port: samTcpPort,
         });
 
-        const { PrimarySession } = await import("../../src/clients/sam/sam");
-        const primary1 = new PrimarySession({
+        const primary1 = createPrimary({
           host: samHost,
           tcpPort: samTcpPort,
           udpPort: samUdpPort,
           privateKey: dest1.private,
         });
-        const primary2 = new PrimarySession({
+        const primary2 = createPrimary({
           host: samHost,
           tcpPort: samTcpPort,
           udpPort: samUdpPort,
@@ -467,14 +482,13 @@ describe.skipIf(!samAvailable)(
           port: samTcpPort,
         });
 
-        const { PrimarySession } = await import("../../src/clients/sam/sam");
-        const primary1 = new PrimarySession({
+        const primary1 = createPrimary({
           host: samHost,
           tcpPort: samTcpPort,
           udpPort: samUdpPort,
           privateKey: dest1.private,
         });
-        const primary2 = new PrimarySession({
+        const primary2 = createPrimary({
           host: samHost,
           tcpPort: samTcpPort,
           udpPort: samUdpPort,
@@ -521,7 +535,7 @@ describe.skipIf(!samAvailable)(
       });
     });
 
-    describe("SAM integration: raw datagrams port filtering", () => {
+    describe.skipIf(isI2pd)("SAM integration: raw datagrams port filtering", () => {
       it("should listen on port 13 and NOT get messages sent to port 14", async () => {
         const dest1 = await generateDestination({
           host: samHost,
@@ -532,14 +546,13 @@ describe.skipIf(!samAvailable)(
           port: samTcpPort,
         });
 
-        const { PrimarySession } = await import("../../src/clients/sam/sam");
-        const primary1 = new PrimarySession({
+        const primary1 = createPrimary({
           host: samHost,
           tcpPort: samTcpPort,
           udpPort: samUdpPort,
           privateKey: dest1.private,
         });
-        const primary2 = new PrimarySession({
+        const primary2 = createPrimary({
           host: samHost,
           tcpPort: samTcpPort,
           udpPort: samUdpPort,
@@ -588,14 +601,13 @@ describe.skipIf(!samAvailable)(
           port: samTcpPort,
         });
 
-        const { PrimarySession } = await import("../../src/clients/sam/sam");
-        const primary1 = new PrimarySession({
+        const primary1 = createPrimary({
           host: samHost,
           tcpPort: samTcpPort,
           udpPort: samUdpPort,
           privateKey: dest1.private,
         });
-        const primary2 = new PrimarySession({
+        const primary2 = createPrimary({
           host: samHost,
           tcpPort: samTcpPort,
           udpPort: samUdpPort,
@@ -634,7 +646,7 @@ describe.skipIf(!samAvailable)(
       });
     });
 
-    describe("SAM integration: streaming data port filtering", () => {
+    describe.skipIf(isI2pd)("SAM integration: streaming data port filtering", () => {
       it("should listen on port 13 and NOT get connections sent to port 14", async () => {
         const dest1 = await generateDestination({
           host: samHost,
@@ -644,14 +656,13 @@ describe.skipIf(!samAvailable)(
           host: samHost,
           port: samTcpPort,
         });
-        const { PrimarySession } = await import("../../src/clients/sam/sam");
-        const primary1 = new PrimarySession({
+        const primary1 = createPrimary({
           host: samHost,
           tcpPort: samTcpPort,
           udpPort: 0,
           privateKey: dest1.private,
         });
-        const primary2 = new PrimarySession({
+        const primary2 = createPrimary({
           host: samHost,
           tcpPort: samTcpPort,
           udpPort: 0,
@@ -697,14 +708,13 @@ describe.skipIf(!samAvailable)(
           port: samTcpPort,
         });
 
-        const { PrimarySession } = await import("../../src/clients/sam/sam");
-        const primary1 = new PrimarySession({
+        const primary1 = createPrimary({
           host: samHost,
           tcpPort: samTcpPort,
           udpPort: 0,
           privateKey: dest1.private,
         });
-        const primary2 = new PrimarySession({
+        const primary2 = createPrimary({
           host: samHost,
           tcpPort: samTcpPort,
           udpPort: 0,

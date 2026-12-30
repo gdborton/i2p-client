@@ -1,9 +1,8 @@
 import { describe, it, beforeAll, expect } from "vitest";
-import { isTcpPortOpen } from "./test-utils";
+import { isTcpPortOpen, i2cpHost, i2cpPort, isI2pd } from "./test-utils";
 import { I2CPSession } from "../../src/clients/i2cp/i2cp";
 
-const i2cpPort = 7654;
-const i2cpAvailable = await isTcpPortOpen(i2cpPort);
+const i2cpAvailable = !isI2pd && (await isTcpPortOpen(i2cpPort, i2cpHost));
 
 describe.skipIf(!i2cpAvailable)(
   "I2CP",
@@ -23,7 +22,7 @@ describe.skipIf(!i2cpAvailable)(
         throw new Error(`I2CP is not listening on port ${i2cpPort}`);
       }
       session1 = new I2CPSession({
-        i2cpHost: "localhost",
+        i2cpHost,
         i2cpPort,
       });
       const session1Ready = new Promise((resolve) => {
@@ -32,7 +31,7 @@ describe.skipIf(!i2cpAvailable)(
         });
       });
       session2 = new I2CPSession({
-        i2cpHost: "localhost",
+        i2cpHost,
         i2cpPort,
       });
       const session2Ready = new Promise((resolve) => {
