@@ -355,7 +355,7 @@ describe("SAM client with fake server", () => {
         accept.once("stream", () => resolve());
       });
 
-      sam.writeToConnection(
+      sam.completeStreamAccept(
         pending.connection,
         "DEST FROM_PORT=0 TO_PORT=0\nhello",
       );
@@ -363,6 +363,26 @@ describe("SAM client with fake server", () => {
       await withTimeout(streamPromise);
       expect(accept.getDestination()).toBe("DEST");
       expect((await withTimeout(dataPromise)).toString()).toBe("hello");
+    });
+
+    it("keeps ACCEPT sockets in protocol mode until the destination line", async () => {
+      const sam = await startServer();
+      const accept = new StreamAcceptSocket({
+        host: sam.host,
+        port: sam.port,
+        sessionId: "accept-harness-mode",
+        fromPort: 0,
+      });
+      sockets.push(accept);
+      await sam.waitForPendingAccept("accept-harness-mode");
+
+      // Bypass Duplex write queuing to simulate a misbehaving client sending
+      // bytes before the destination line arrives.
+      (
+        accept as unknown as { socket: { write(data: string): void } }
+      ).socket.write("EARLY\n");
+      await sam.waitForCommand((command) => command.name === "EARLY");
+      expect(sam.streamData).toHaveLength(0);
     });
 
     it("handles a STREAM ACCEPT destination line split across chunks", async () => {
