@@ -78,6 +78,14 @@ describe("Destination", () => {
     expect(destination.verify(data, sig)).toBeTruthy();
   });
 
+  test("defaults to Ed25519 destinations", () => {
+    const { destination } = generateLocalDestination();
+    expect(destination.signingPublicKeyType).toBe(
+      SIGNING_PUBLIC_KEY_TYPE.EdDSA_SHA512_Ed25519,
+    );
+    expect(destination.byteLength).toBe(391);
+  });
+
   test("rejects destinations with unsupported key types or truncated buffers", () => {
     const { destination } = generateLocalDestination(
       SIGNING_PUBLIC_KEY_TYPE.EdDSA_SHA512_Ed25519,

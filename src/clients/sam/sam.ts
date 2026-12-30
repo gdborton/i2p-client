@@ -868,6 +868,13 @@ export class StreamAcceptSocket extends BaseSamSocket {
     await this.helloCompleted;
     this.socket.write.apply(this.socket, args);
   }
+
+  async end(data?: string | Buffer) {
+    if (data !== undefined) {
+      await this.write(data);
+    }
+    this.destroy();
+  }
 }
 
 export class StreamSocket extends BaseSamSocket {
@@ -900,6 +907,13 @@ export class StreamSocket extends BaseSamSocket {
   async write(...args: Parameters<Socket["write"]>) {
     await this.helloCompleted;
     this.socket.write.apply(this.socket, args);
+  }
+
+  async end(data?: string | Buffer) {
+    if (data !== undefined) {
+      await this.write(data);
+    }
+    this.destroy();
   }
 }
 

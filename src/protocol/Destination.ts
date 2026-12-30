@@ -377,7 +377,7 @@ const keyPairMap: Record<
 };
 
 export const generateLocalDestination = (
-  signingType: DESTINATION_SIGNING_KEYS = SIGNING_PUBLIC_KEY_TYPE.DSA_SHA1,
+  signingType: DESTINATION_SIGNING_KEYS = SIGNING_PUBLIC_KEY_TYPE.EdDSA_SHA512_Ed25519,
 ): {
   destination: LocalDestination;
   privateSigningKey: Uint8Array;

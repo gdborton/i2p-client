@@ -82,8 +82,9 @@ const stream = await streamSession.createStream({
 });
 // ^ stream is a socket that you can use to send data to the remote destination
 
-streamSession.on("stream", (stream: Socket) => {
+streamSession.on("stream", (stream) => {
   stream.write("HI");
+  stream.end();
 });
 
 // creating a `fetch` function that works with i2p without a proxy
