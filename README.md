@@ -15,17 +15,17 @@ const primarySession = new PrimarySession({
   host: samHost,
   tcpPort: samTcpPort,
   udpPort: samUdpPort,
-  publicKey: destination.public,
   privateKey: destination.private,
 });
 
 // Datagram Sessions
 
 const listenPort = 14;
+const payload = Buffer.from("Hello World!");
+
 const datagramSession = await primarySession.getOrCreateSubsession(
   "my-application-name",
   "DATAGRAM",
-  samUdpPort,
   listenPort, // <-- optional: the i2p port to listen on for incoming DATAGRAM requests
 );
 
@@ -52,12 +52,10 @@ datagramSession.sendRepliableDatagram(
 const rawDatagramSession = await primarySession.getOrCreateSubsession(
   "raw1",
   "RAW",
-  13, // optional: the i2p port to list on for incoming RAW requests
+  13, // optional: the i2p port to listen on for incoming RAW requests
 );
 
 rawDatagramSession.on("rawDatagram", (payload: Buffer) => {});
-
-const payload = Buffer.from("Hello World!");
 
 rawDatagramSession.sendRawDatagram(
   destination.public, // base64 or base32 destination, router support varies base64 is safer
@@ -82,9 +80,23 @@ const stream = await streamSession.createStream({
 });
 // ^ stream is a socket that you can use to send data to the remote destination
 
-streamSession.on("stream", (stream: Socket) => {
+streamSession.on("stream", (stream) => {
   stream.write("HI");
+  stream.end();
 });
+
+// SAM streams are Node Duplex streams, but SAM has no TCP-style half-close:
+// stream.end() closes the whole SAM stream connection. Call stream.destroy()
+// to abort. PrimarySession.close() closes pending accepts, UDP sockets, and
+// the control socket; active streams are independent SAM sockets and should
+// be closed/destroyed explicitly by the application.
+
+// creating a `fetch` function that works with i2p without a proxy
+import { createFetch } from "i2p-client/utils/fetch";
+
+const fetch = await createFetch({ session: primarySession });
+
+await fetch("http://someAddress.i2p/");
 ```
 
 # I2CP

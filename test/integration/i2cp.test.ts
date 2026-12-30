@@ -1,15 +1,16 @@
-import { describe, it, beforeAll, expect } from "vitest";
-import { isTcpPortOpen } from "./test-utils";
+import { describe, it, beforeAll, afterAll, expect } from "vitest";
+import { isTcpPortOpen, i2cpHost, i2cpPort, isI2pd } from "./test-utils";
 import { I2CPSession } from "../../src/clients/i2cp/i2cp";
 
-describe(
+const i2cpAvailable = !isI2pd && (await isTcpPortOpen(i2cpPort, i2cpHost));
+
+describe.skipIf(!i2cpAvailable)(
   "I2CP",
   {
     timeout: 20_000,
     retry: 3,
   },
   () => {
-    const i2cpPort = 7654;
     let session1: I2CPSession;
     let session2: I2CPSession;
     let port1: ReturnType<typeof session1.connect>;
@@ -17,12 +18,11 @@ describe(
 
     beforeAll(async () => {
       // ensure that i2cp is listening
-      const i2cpListening = await isTcpPortOpen(i2cpPort);
-      if (!i2cpListening) {
+      if (!i2cpAvailable) {
         throw new Error(`I2CP is not listening on port ${i2cpPort}`);
       }
       session1 = new I2CPSession({
-        i2cpHost: "localhost",
+        i2cpHost,
         i2cpPort,
       });
       const session1Ready = new Promise((resolve) => {
@@ -31,7 +31,7 @@ describe(
         });
       });
       session2 = new I2CPSession({
-        i2cpHost: "localhost",
+        i2cpHost,
         i2cpPort,
       });
       const session2Ready = new Promise((resolve) => {
@@ -43,6 +43,11 @@ describe(
       await session2Ready;
       port1 = session1.connect(13);
       port2 = session2.connect(14);
+    });
+
+    afterAll(() => {
+      session1?.close();
+      session2?.close();
     });
 
     describe("Streaming", () => {

@@ -1,3 +1,24 @@
+const unquoteSamValue = (value: string): string => {
+  const trimmed = value.trim();
+  if (!(trimmed.startsWith('"') && trimmed.endsWith('"'))) return value;
+  const inner = trimmed.slice(1, -1);
+  let result = "";
+  for (let i = 0; i < inner.length; i++) {
+    const char = inner[i];
+    if (char === "\\" && i + 1 < inner.length) {
+      const next = inner[++i];
+      if (next === '"' || next === "\\") {
+        result += next;
+      } else {
+        result += `\\${next}`;
+      }
+    } else {
+      result += char;
+    }
+  }
+  return result;
+};
+
 export enum SamReplies {
   REPLY_HELLO = "HELLO REPLY",
   REPLY_STREAM = "STREAM STATUS",
@@ -48,7 +69,6 @@ interface Args {
     args:
       | {
           RESULT: "OK";
-          ID: string;
           MESSAGE: string;
         }
       | {
@@ -120,9 +140,11 @@ export const parseMessage = <T extends SamReplies>(msg: string): Args[T] => {
     const value = arg.substring(eqIndex + 1);
     if (key) {
       try {
-        argsObj[key] = value.startsWith('"') ? JSON.parse(value) : value;
+        argsObj[key] = value.startsWith('"')
+          ? unquoteSamValue(value)
+          : value;
       } catch (e) {
-        console.error(`Error parsing value '${value}'`, e);
+        console.error(`Error parsing msg '${msg}'`, e);
         throw new Error("Error parsing value");
       }
     }
@@ -142,11 +164,19 @@ const parseArgString = (argString: string): string[] => {
   const args: string[] = [];
   let currentArg = "";
   let inQuotes = false;
+  let escaped = false;
 
   for (let i = 0; i < argString.length; i++) {
     const char = argString[i];
 
-    if (char === '"') {
+    if (escaped) {
+      currentArg += char;
+      escaped = false;
+    } else if (char === "\\") {
+      // Keep the escape sequence intact for JSON.parse() to decode.
+      currentArg += char;
+      escaped = true;
+    } else if (char === '"') {
       inQuotes = !inQuotes; // Toggle the inQuotes flag
       currentArg += char;
     } else if (char === " " && !inQuotes) {

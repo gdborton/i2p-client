@@ -39,5 +39,48 @@ describe("sam-utils", () => {
         },
       });
     });
+
+    it("should parse results ok", () => {
+      expect(
+        parseMessage(
+          `SESSION STATUS RESULT=OK ID="b2-torrent-STREAM-191040" MESSAGE="ADD b2-torrent-STREAM-191040"\n`,
+        ),
+      ).toEqual({
+        args: {
+          ID: "b2-torrent-STREAM-191040",
+          MESSAGE: "ADD b2-torrent-STREAM-191040",
+          RESULT: "OK",
+        },
+        type: "SESSION STATUS",
+      });
+    });
+
+    it("should parse escaped quotes and backslashes in quoted values", () => {
+      expect(
+        parseMessage(
+          'SESSION STATUS RESULT=I2P_ERROR MESSAGE="bad \\"key\\" C:\\\\path"',
+        ),
+      ).toEqual({
+        args: {
+          MESSAGE: 'bad "key" C:\\path',
+          RESULT: "I2P_ERROR",
+        },
+        type: "SESSION STATUS",
+      });
+    });
+
+    it("keeps non-SAM backslash sequences literal", () => {
+      expect(
+        parseMessage(
+          'SESSION STATUS RESULT=I2P_ERROR MESSAGE="line\\nnext"',
+        ),
+      ).toEqual({
+        args: {
+          MESSAGE: "line\\nnext",
+          RESULT: "I2P_ERROR",
+        },
+        type: "SESSION STATUS",
+      });
+    });
   });
 });

@@ -7,7 +7,6 @@ import LRU from "quick-lru";
 import TypedEmitter from "typed-emitter";
 import { generateKeyPair as generateX25519KeyPair } from "ecies-25519";
 
-import { generatePrivateKeyPair as genEgamlKeyPair } from "../../crypto/elgamal.js";
 import { stringDestinationToBuffer } from "../../utils/utils.js";
 import {
   Destination,
@@ -109,31 +108,18 @@ const I2CPBufferToString = (buffer: Buffer) => {
   return buffer.subarray(1, length + 1).toString("utf-8");
 };
 
-const stringToI2CPBuffer = (string: string | null) => {
+export const stringToI2CPBuffer = (string: string | null) => {
   if (string === null) {
     return Buffer.from([0]); // Write 0 length for null strings
-  } else {
-    const len = string.length;
-    if (len > 255) {
-      throw new Error(
-        `The I2P data spec limits strings to 255 bytes or less, but this is ${len} [${string}]`,
-      );
-    }
-
-    // Write the length as a single byte
-    const lengthBuffer = Buffer.alloc(1);
-    lengthBuffer.writeUInt8(len, 0); // 4 bytes for length
-    // convert lengthBuffer to a number
-    // const lengthBuffer = Buffer.from([len]);
-
-    // Write each character as a byte
-    const bytes = Buffer.alloc(len);
-    for (let i = 0; i < len; i++) {
-      bytes[i] = string.charCodeAt(i) & 0xff;
-    }
-
-    return Buffer.from([...lengthBuffer, ...bytes]);
   }
+  const bytes = Buffer.from(string, "utf8");
+  const len = bytes.byteLength;
+  if (len > 255) {
+    throw new Error(
+      `The I2P data spec limits strings to 255 bytes or less, but this is ${len} [${string}]`,
+    );
+  }
+  return Buffer.concat([Buffer.from([len]), bytes]);
 };
 
 const createMessageBuffer = (
@@ -150,14 +136,20 @@ const createMessageBuffer = (
   return Buffer.concat([header, message]);
 };
 
-const createDateGetMessage = (version: string): Buffer => {
+const createDateGetMessage = (
+  version: string,
+  username?: string,
+  password?: string,
+): Buffer => {
   const versionBuffer = stringToI2CPBuffer(version);
-  // Emissary requires the options Mapping even though the spec says it's optional
-  // An empty mapping is 2 bytes (0x00 0x00 for length)
-  const emptyOptionsMapping = Buffer.alloc(2);
+  const options: Record<string, string> = {};
+  if (username !== undefined && password !== undefined) {
+    options["i2cp.username"] = username;
+    options["i2cp.password"] = password;
+  }
   return createMessageBuffer(
     "GetDateMessage",
-    Buffer.concat([versionBuffer, emptyOptionsMapping]),
+    Buffer.concat([versionBuffer, createOptionsBuffer(options)]),
   );
 };
 
@@ -195,7 +187,10 @@ type PortEvents = {
   nonRepliableMessage: (sourcePort: number, payload: Buffer) => void;
 };
 
-const lookupCache: LRU<string, Buffer> = new LRU({ maxSize: 1000 });
+const LOOKUP_CACHE_TTL_MS = 5 * 60 * 1000;
+const lookupCache: LRU<string, { value: Buffer; expiresAt: number }> = new LRU({
+  maxSize: 1000,
+});
 
 export class I2CPPort extends (EventEmitter as new () => TypedEmitter<PortEvents>) {
   public portNumber: number;
@@ -277,9 +272,9 @@ const createLeaseSet2Header = (
   return result;
 };
 
-const createOptionsBuffer = (options: Record<string, string>): Buffer => {
+function createOptionsBuffer(options: Record<string, string>): Buffer {
   // https://geti2p.net/spec/common-structures#type-mapping
-  const optionsLengthBuffer = Buffer.alloc(2); // 2 bytes for options, this is a mapping, but we're not going to pass any options yet
+  const optionsLengthBuffer = Buffer.alloc(2); // 2 bytes for options
   let optionsMapBuffer = Buffer.alloc(0);
   Object.keys(options)
     .sort() // ensure we're consistently sorting
@@ -297,7 +292,7 @@ const createOptionsBuffer = (options: Record<string, string>): Buffer => {
     });
   optionsLengthBuffer.writeUInt16BE(optionsMapBuffer.byteLength, 0); // 2 bytes for options length
   return Buffer.concat([optionsLengthBuffer, optionsMapBuffer]);
-};
+}
 
 // https://geti2p.net/en/docs/protocol/i2cp#options
 type SessionOptions = {
@@ -317,13 +312,11 @@ enum enctryptionKeyTypeMap {
   ECIES_X25519 = 4,
 }
 
-const CreateLeaseSet2Message = (
+export const CreateLeaseSet2Message = (
   dest: LocalDestination,
   sessionId: number,
   leasesBuffer: Buffer,
 ) => {
-  const { publicKey: elgamalPublic, privateKey: elgamalPrivate } =
-    genEgamlKeyPair();
   const { publicKey: x25519Public, privateKey: x25519Private } =
     generateX25519KeyPair();
   const keys: {
@@ -331,11 +324,6 @@ const CreateLeaseSet2Message = (
     private: Uint8Array;
     type: enctryptionKeyTypeMap;
   }[] = [
-    {
-      type: enctryptionKeyTypeMap.ELGAMAL_2048,
-      public: Buffer.from(elgamalPublic.toString(16), "hex"),
-      private: Buffer.from(elgamalPrivate.toString(16), "hex"),
-    },
     {
       type: enctryptionKeyTypeMap.ECIES_X25519,
       public: x25519Public,
@@ -510,54 +498,118 @@ export class I2CPSession extends (EventEmitter as new () => TypedEmitter<Events>
   private streams: Record<number, I2CPSocket> = {};
 
   private socketConnected = false;
+  private socketReadBuffer: Buffer = Buffer.alloc(0);
+  private reconnectTimer: NodeJS.Timeout | null = null;
+  private closed = false;
+  private socketConfig?: { host: string; port: number };
+  private username?: string;
+  private password?: string;
+  private reconnectDelayMs: number;
 
   constructor(
     {
       i2cpPort,
       i2cpHost,
       destination,
+      username,
+      password,
+      reconnectDelayMs = 5000,
     }: {
       i2cpPort: number;
       i2cpHost: string;
       destination?: LocalDestination;
+      username?: string;
+      password?: string;
+      reconnectDelayMs?: number;
     } = {
       i2cpPort: 7654,
       i2cpHost: "localhost",
     },
   ) {
     super();
+    if (
+      (username === undefined && password !== undefined) ||
+      (username !== undefined && password === undefined)
+    ) {
+      throw new Error("I2CP username and password must both be provided");
+    }
+    this.username = username;
+    this.password = password;
+    this.reconnectDelayMs = reconnectDelayMs;
     this.destination = destination
       ? destination
-      : generateLocalDestination(SIGNING_PUBLIC_KEY_TYPE.DSA_SHA1).destination;
+      : generateLocalDestination(
+          SIGNING_PUBLIC_KEY_TYPE.EdDSA_SHA512_Ed25519,
+        ).destination;
     const socketConfig = {
       host: i2cpHost,
       port: i2cpPort,
     };
+    this.socketConfig = socketConfig;
     this.socket = new Socket().connect(socketConfig);
-    let reconnectTimer: NodeJS.Timeout | null = null;
     this.socket.on("connect", () => {
-      clearInterval(reconnectTimer!);
+      this.clearReconnectTimer();
       this.socketConnected = true;
+      this.sessionId = null;
+      this.socketReadBuffer = Buffer.alloc(0);
+      this.write(I2CP_PROTOCOL_VERSION_BYTE);
+      this.write(
+        createDateGetMessage(I2CP_VERSION, this.username, this.password),
+      );
     });
-    const attemptReconnect = () => {
-      reconnectTimer = setInterval(() => {
-        clearInterval(reconnectTimer!);
-        if (this.socketConnected) return;
-        reconnectTimer = null;
-        this.socket.connect(socketConfig);
-      }, 5000);
-    };
     this.socket.on("close", () => {
       this.socketConnected = false;
-      // reconnect logic can be added here
-      attemptReconnect();
+      this.sessionId = null;
+      this.socketReadBuffer = Buffer.alloc(0);
+      this.clearReconnectTimer();
+      this.scheduleReconnect();
     });
-    this.socket.on("error", (error) => {
-      attemptReconnect();
+    this.socket.on("error", () => {
+      this.socketConnected = false;
+      this.scheduleReconnect();
     });
-    this.socket.on("data", this.routeMessage);
-    this.write(I2CP_PROTOCOL_VERSION_BYTE);
-    this.write(createDateGetMessage(I2CP_VERSION));
+    this.socket.on("data", (data) => this.handleSocketData(data));
+  }
+
+  private clearReconnectTimer() {
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
+
+  private scheduleReconnect() {
+    if (this.closed || this.socketConnected || this.reconnectTimer) return;
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (this.closed || this.socketConnected) return;
+      this.socket.connect(this.socketConfig!);
+    }, this.reconnectDelayMs);
+    this.reconnectTimer.unref?.();
+  }
+
+  public close() {
+    if (this.closed) return;
+    this.clearReconnectTimer();
+    if (this.sessionId) {
+      try {
+        this.write(
+          createMessageBuffer("DestroySessionMessage", this.sessionId),
+        );
+      } catch {}
+    }
+    this.closed = true;
+    for (const [, , reject] of Array.from(this.lookupHandlers.values())) {
+      try {
+        reject(new Error("I2CPSession closed"));
+      } catch {}
+    }
+    this.lookupHandlers.clear();
+    this.socketConnected = false;
+    this.sessionId = null;
+    try {
+      this.socket.end();
+    } catch {}
   }
 
   getDestinationString() {
@@ -650,31 +702,38 @@ export class I2CPSession extends (EventEmitter as new () => TypedEmitter<Events>
       throw new Error("Invalid destination string");
     if (!destString.includes(".i2p"))
       throw new Error("Invalid destination host string");
+    if (!this.sessionId) throw new Error("Session not started yet");
+    const sessionId = this.sessionId;
     const cached = lookupCache.get(destString);
-    if (cached) return Promise.resolve(cached);
-    return new Promise(async (resolve, reject) => {
-      if (!this.sessionId) throw new Error("Session not started yet");
+    if (cached) {
+      if (cached.expiresAt > Date.now()) {
+        return Promise.resolve(cached.value);
+      }
+      lookupCache.delete(destString);
+    }
+    return new Promise((resolve, reject) => {
       const lookupId = this.generateLookupId();
-      const timeout = setTimeout(() => {
-        reject(new Error("timeout"));
-      }, 10_000);
-      let resolved = false;
-      let rejected = false;
+      let timeout: NodeJS.Timeout;
+      let settled = false;
       const cleanup = () => {
         clearTimeout(timeout);
         this.lookupHandlers.delete(lookupId);
-        if (resolved || rejected) throw new Error("Promise already settled.");
       };
       const resolveFn = (destination: Buffer) => {
+        if (settled) return;
+        settled = true;
         cleanup();
-        resolved = true;
         resolve(destination);
       };
       const rejectFn = (reason: Error) => {
+        if (settled) return;
+        settled = true;
         cleanup();
-        rejected = true;
         reject(reason);
       };
+      timeout = setTimeout(() => {
+        rejectFn(new Error("timeout"));
+      }, 10_000);
       this.lookupHandlers.set(lookupId, [destString, resolveFn, rejectFn]);
       const requestIdBuffer = Buffer.alloc(4);
       requestIdBuffer.writeUInt32BE(lookupId, 0);
@@ -682,7 +741,7 @@ export class I2CPSession extends (EventEmitter as new () => TypedEmitter<Events>
       timeoutBuffer.writeUInt32BE(10_000, 0); // ms
       const requestTypeBuffer = Buffer.from([0x01]); // host name string
       const lookupPayload = Buffer.concat([
-        this.sessionId,
+        sessionId,
         requestIdBuffer,
         timeoutBuffer,
         requestTypeBuffer,
@@ -744,6 +803,23 @@ export class I2CPSession extends (EventEmitter as new () => TypedEmitter<Events>
     this.write(sendMessage);
   };
 
+  private handleSocketData(data: Buffer) {
+    this.socketReadBuffer =
+      this.socketReadBuffer.length > 0
+        ? Buffer.concat([this.socketReadBuffer, data])
+        : Buffer.from(data);
+    while (this.socketReadBuffer.length >= 5) {
+      const bodyLength = this.socketReadBuffer.readUInt32BE(0);
+      const frameLength = 5 + bodyLength;
+      if (this.socketReadBuffer.length < frameLength) {
+        return;
+      }
+      const frame = this.socketReadBuffer.subarray(0, frameLength);
+      this.socketReadBuffer = this.socketReadBuffer.subarray(frameLength);
+      this.routeMessage(frame);
+    }
+  }
+
   private routeMessage = (data: Buffer) => {
     const decoded = decodeMessage(data);
     const messageType = decoded.messageType;
@@ -781,6 +857,13 @@ export class I2CPSession extends (EventEmitter as new () => TypedEmitter<Events>
   };
 
   private write(message: Buffer) {
+    if (
+      this.closed ||
+      this.socket.destroyed ||
+      this.socket.writableEnded
+    ) {
+      return;
+    }
     this.socket.write(message, (err) => {
       if (err) console.error("Error writing message:", err);
     });
@@ -951,7 +1034,10 @@ export class I2CPSession extends (EventEmitter as new () => TypedEmitter<Events>
     const [queryString, resolve, reject] = handlers;
     if (resultCode === HOST_REPLY_STATUS.SUCCESS) {
       const buff = new Destination(data.subarray(7)).buffer;
-      lookupCache.set(queryString, buff);
+      lookupCache.set(queryString, {
+        value: buff,
+        expiresAt: Date.now() + LOOKUP_CACHE_TTL_MS,
+      });
       return resolve(buff);
     } else {
       switch (resultCode) {
@@ -1010,10 +1096,12 @@ export class I2CPSession extends (EventEmitter as new () => TypedEmitter<Events>
   };
 }
 
-const generateSessionConfigBuffer = (destination: LocalDestination) => {
+export const generateSessionConfigBuffer = (
+  destination: LocalDestination,
+) => {
   const optionsBuffer = createSessionOptionsBuffer({
     "i2cp.fastReceive": "true",
-    "i2cp.leaseSetEncType": "4,0",
+    "i2cp.leaseSetEncType": "4",
   });
   const now = Date.now();
   const dateBuffer = Buffer.alloc(8);
