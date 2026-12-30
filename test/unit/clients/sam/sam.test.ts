@@ -912,6 +912,69 @@ describe("SAM client with fake server", () => {
       expect(requests.length).toBeGreaterThanOrEqual(2);
     });
 
+    it("parses NAMING LOOKUP OPTIONS=true replies", async () => {
+      const sam = await startServer();
+      const primary = makePrimary(sam);
+      sam.namingLookupHandler = (command, s) => {
+        s.respondToCommand(
+          command,
+          `NAMING REPLY RESULT=OK NAME=${command.args.NAME} VALUE=AAAA OPTION:_smtp._tcp="1 86400 0 0 25 bbbb.b32.i2p" OPTION:foo="bar baz"\n`,
+        );
+      };
+
+      const result = await withTimeout(
+        primary.nameLookup("service.i2p", { options: true }),
+      );
+      expect(result).toEqual({
+        destination: "AAAA",
+        options: {
+          "_smtp._tcp": "1 86400 0 0 25 bbbb.b32.i2p",
+          foo: "bar baz",
+        },
+      });
+      const command = sam.commands.find(
+        (cmd) => cmd.name === "NAMING LOOKUP",
+      );
+      expect(command?.line).toContain("OPTIONS=true");
+    });
+
+    it("performs options lookup for a full base64 destination", async () => {
+      const sam = await startServer();
+      const primary = makePrimary(sam);
+      const { destination } = generateLocalDestination(
+        SIGNING_PUBLIC_KEY_TYPE.EdDSA_SHA512_Ed25519,
+      );
+      sam.namingLookupHandler = (command, s) => {
+        s.respondToCommand(
+          command,
+          `NAMING REPLY RESULT=OK NAME=${destination.string} VALUE=${destination.string}\n`,
+        );
+      };
+
+      const result = await withTimeout(
+        primary.nameLookup(destination.string, { options: true }),
+      );
+      expect(result.destination).toBe(destination.string);
+      expect(
+        sam.commands.some((cmd) => cmd.name === "NAMING LOOKUP"),
+      ).toBe(true);
+    });
+
+    it("surfaces LEASESET_NOT_FOUND for options lookups", async () => {
+      const sam = await startServer();
+      const primary = makePrimary(sam);
+      sam.namingLookupHandler = (command, s) => {
+        s.respondToCommand(
+          command,
+          `NAMING REPLY RESULT=LEASESET_NOT_FOUND NAME=${command.args.NAME}\n`,
+        );
+      };
+
+      await expect(
+        withTimeout(primary.nameLookup("missing.i2p", { options: true })),
+      ).rejects.toThrow(/LEASESET_NOT_FOUND/);
+    });
+
     it("does not share cached lookups across different SAM servers", async () => {
       const sam1 = await startServer();
       const sam2 = await startServer();

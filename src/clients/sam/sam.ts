@@ -37,6 +37,16 @@ export type SamConnectionOptions = {
   tls?: boolean | ConnectionOptions;
 };
 
+export type NameLookupOptions = {
+  options?: boolean;
+  timeoutMs?: number;
+};
+
+export type NameLookupResult = {
+  destination: string;
+  options: Record<string, string>;
+};
+
 function validateAuthOptions(user?: string, password?: string) {
   if (
     (user === undefined && password !== undefined) ||
@@ -231,9 +241,10 @@ const cachedLookups = new QuickLRU<string, { value: string; expiresAt: number }>
 });
 
 type PendingLookup = {
-  resolve: (value: string) => void;
+  resolve: (value: string | NameLookupResult) => void;
   reject: (error: Error) => void;
   timer: NodeJS.Timeout;
+  includeOptions: boolean;
 };
 
 type StaleWaiter = {
@@ -359,18 +370,19 @@ abstract class BaseSamSocket extends EventEmitter {
   public async performNameLookup(
     name: string,
     timeoutMs = 50_000,
-  ): Promise<string> {
+    includeOptions = false,
+  ): Promise<string | NameLookupResult> {
     if (typeof name !== "string" || name.length === 0) {
       throw new Error("Lookup name must be a non-empty string");
     }
     if (/[\s"\\]/.test(name)) {
       throw new Error("Lookup name must not contain whitespace or quotes");
     }
-    if (isBase64Destination(name)) {
+    if (!includeOptions && isBase64Destination(name)) {
       return name;
     }
     await this.helloCompleted;
-    if (name !== "ME") {
+    if (!includeOptions && name !== "ME") {
       const cacheKey = this.lookupCacheKey(name);
       const cached = cachedLookups.get(cacheKey);
       if (cached && cached.expiresAt > Date.now()) {
@@ -380,7 +392,7 @@ abstract class BaseSamSocket extends EventEmitter {
     }
     while (this.staleLookups.has(name)) {
       await this.waitForStaleLookup(name, timeoutMs);
-      if (name !== "ME") {
+      if (!includeOptions && name !== "ME") {
         const cached = cachedLookups.get(this.lookupCacheKey(name));
         if (cached && cached.expiresAt > Date.now()) {
           return cached.value;
@@ -391,6 +403,7 @@ abstract class BaseSamSocket extends EventEmitter {
       const pending: PendingLookup = {
         resolve,
         reject,
+        includeOptions,
         timer: setTimeout(() => {
           const wasLastWaiter = this.removePendingLookup(name, pending);
           if (wasLastWaiter) {
@@ -404,8 +417,23 @@ abstract class BaseSamSocket extends EventEmitter {
         pendingForName = new Set();
         this.pendingLookups.set(name, pendingForName);
         pendingForName.add(pending);
-        this.socket.write(`NAMING LOOKUP NAME=${name}\n`);
+        this.socket.write(
+          `NAMING LOOKUP NAME=${name}${includeOptions ? " OPTIONS=true" : ""}\n`,
+        );
       } else {
+        if (
+          Array.from(pendingForName).some(
+            (existing) => existing.includeOptions !== includeOptions,
+          )
+        ) {
+          clearTimeout(pending.timer);
+          reject(
+            new Error(
+              `Conflicting lookup options already in progress for ${name}`,
+            ),
+          );
+          return;
+        }
         // The SAM protocol does not include a request ID in NAMING LOOKUP, so
         // share the single outstanding request for this name.
         pendingForName.add(pending);
@@ -510,6 +538,14 @@ abstract class BaseSamSocket extends EventEmitter {
       return;
     }
     this.pendingLookups.delete(lookupKey);
+    const lookupOptions: Record<string, string> = {};
+    for (const [key, value] of Object.entries(
+      msg.args as Record<string, string | undefined>,
+    )) {
+      if (key.startsWith("OPTION:") && value !== undefined) {
+        lookupOptions[key.slice("OPTION:".length)] = value;
+      }
+    }
     for (const pending of pendingForName) {
       clearTimeout(pending.timer);
       if (msg.args.RESULT === "OK" && msg.args.VALUE !== undefined) {
@@ -517,13 +553,20 @@ abstract class BaseSamSocket extends EventEmitter {
         if (value.length % 4 !== 0) {
           value = addBase64Padding(value);
         }
-        if (lookupKey !== "ME") {
+        if (!pending.includeOptions && lookupKey !== "ME") {
           cachedLookups.set(this.lookupCacheKey(lookupKey), {
             value,
             expiresAt: Date.now() + LOOKUP_CACHE_TTL_MS,
           });
         }
-        pending.resolve(value);
+        if (pending.includeOptions) {
+          pending.resolve({
+            destination: value,
+            options: lookupOptions,
+          });
+        } else {
+          pending.resolve(value);
+        }
       } else {
         pending.reject(
           new Error(msg.args.MESSAGE ?? msg.args.RESULT ?? "LOOKUP_FAILED"),
@@ -2051,8 +2094,33 @@ export class PrimarySession {
     return subsessionPromise as Promise<InstanceType<(typeof SessionMap)[T]>>;
   }
 
-  public async nameLookup(name: string, timeoutMs?: number): Promise<string> {
-    return this.controlSocket.performNameLookup(name, timeoutMs);
+  public nameLookup(
+    name: string,
+    options: { options: true; timeoutMs?: number },
+  ): Promise<NameLookupResult>;
+  public nameLookup(
+    name: string,
+    timeoutOrOptions?:
+      | number
+      | { options?: false; timeoutMs?: number },
+  ): Promise<string>;
+  public async nameLookup(
+    name: string,
+    timeoutOrOptions?: number | NameLookupOptions,
+  ): Promise<string | NameLookupResult> {
+    let timeoutMs: number | undefined;
+    let includeOptions = false;
+    if (typeof timeoutOrOptions === "number") {
+      timeoutMs = timeoutOrOptions;
+    } else if (timeoutOrOptions) {
+      timeoutMs = timeoutOrOptions.timeoutMs;
+      includeOptions = timeoutOrOptions.options === true;
+    }
+    return this.controlSocket.performNameLookup(
+      name,
+      timeoutMs,
+      includeOptions,
+    );
   }
 
   public getConnectionOptions(): SamConnectionOptions {
