@@ -48,7 +48,6 @@ interface Args {
     args:
       | {
           RESULT: "OK";
-          ID: string;
           MESSAGE: string;
         }
       | {

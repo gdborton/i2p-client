@@ -9,12 +9,13 @@ const chunkArr = <T>(arr: T[], chunkSize: number) => {
   return chunks;
 };
 
-export const createFetch = (opts: {
+export const createFetch = async (opts: {
   session: PrimarySession;
-}): typeof fetch => {
-  const fetchStreamSession = opts.session.getOrCreateSubsession(
+}): Promise<typeof fetch> => {
+  const fetchStreamSession = await opts.session.getOrCreateSubsession(
     "i2p-fetch",
     "STREAM",
+    9999,
   );
   const i2pFetch: typeof fetch = async (
     input: string | URL | Request,
@@ -35,9 +36,7 @@ export const createFetch = (opts: {
       ].join("\r\n") + "\r\n\r\n";
     return new Promise(async (resolve, reject) => {
       try {
-        const stream = await (
-          await fetchStreamSession
-        ).createStream({
+        const stream = await fetchStreamSession.createStream({
           destination: parsed.hostname,
           toPort: parsed.port ? parseInt(parsed.port) : 80,
           fromPort: 0,

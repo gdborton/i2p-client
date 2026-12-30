@@ -182,7 +182,7 @@ abstract class BaseSamSocket extends EventEmitter {
         }
       } else if (msg.type === SamReplies.REPLY_SESSION) {
         if (msg.args.RESULT === "OK") {
-          this.emit("session", msg.args.ID);
+          this.emit("session");
         } else {
           console.error("SESSION ERROR:", msg);
         }
@@ -273,7 +273,8 @@ class ControlSocket extends BaseSamSocket {
     await this.primarySessionCreated();
     return new Promise((resolve, reject) => {
       const listenUdpPort = Math.floor(Math.random() * 10000 + 40000);
-      this.once("session", (_sessionId) => {
+      this.once("session", () => {
+        console.log("session complete", id);
         const opts = {
           host: this.host,
           port: style === "STREAM" ? this.port : this.primarySession.udpPort,
@@ -307,6 +308,7 @@ class ControlSocket extends BaseSamSocket {
         reject(new Error("Error creating session"));
       });
       const sessionMessage = `SESSION ADD STYLE=${style} ID=${id} ${fromPort ? `FROM_PORT=${fromPort}` : ""}${toPort ? ` TO_PORT=${toPort}` : ""}${fromPort ? ` LISTEN_PORT=${fromPort}` : ""}${style !== "STREAM" ? ` PORT=${listenUdpPort}` : ""}\n`;
+      console.log("adding session:", id);
       this.socket.write(sessionMessage);
     });
   }
@@ -385,7 +387,7 @@ export class StreamAcceptSocket extends BaseSamSocket {
       }
     } else if (msg.type === SamReplies.REPLY_SESSION) {
       if (msg.args.RESULT === "OK") {
-        this.emit("session", msg.args.ID);
+        this.emit("session");
       } else {
         console.error("SESSION ERROR:", msg.args.RESULT);
       }
