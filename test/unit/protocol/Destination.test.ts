@@ -1,6 +1,7 @@
 import { describe, test, expect } from "vitest";
 
 import {
+  Destination,
   generateLocalDestination,
   LocalDestination,
   SIGNING_PUBLIC_KEY_TYPE,
@@ -75,6 +76,21 @@ describe("Destination", () => {
     const sig = destination.sign(data);
     expect(sig.byteLength).toBe(96);
     expect(destination.verify(data, sig)).toBeTruthy();
+  });
+
+  test("rejects destinations with unsupported key types or truncated buffers", () => {
+    const { destination } = generateLocalDestination(
+      SIGNING_PUBLIC_KEY_TYPE.EdDSA_SHA512_Ed25519,
+    );
+    expect(() =>
+      new Destination(destination.buffer.subarray(0, destination.byteLength - 1)),
+    ).toThrow(/too short|unsupported|invalid/i);
+
+    const unknownKeyType = Buffer.from(destination.buffer);
+    unknownKeyType.writeUInt16BE(999, 387);
+    expect(() => new Destination(unknownKeyType)).toThrow(
+      /unsupported|invalid/i,
+    );
   });
 
   test("DSA payload signatures use SHA1withDSA over the raw payload", () => {

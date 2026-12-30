@@ -6,6 +6,7 @@ import dgram from "node:dgram";
 // @ts-expect-error
 import split2 from "split2";
 import TypedEmitter from "typed-emitter";
+import { getPublicKey } from "@noble/ed25519";
 import {
   b64stringToB32String,
   stringDestinationToBuffer,
@@ -33,6 +34,9 @@ function normalizeDestination(destination: string): string {
   }
   // Hostnames and b32/b33 addresses have dots; base64 destinations do not.
   if (destination.includes(".")) return destination;
+  if (!isBase64Destination(destination)) {
+    throw new Error("Invalid destination");
+  }
   return addBase64Padding(destination);
 }
 
@@ -86,17 +90,22 @@ export function extractSigningPrivateKey(
   const publicBuffer = stringDestinationToBuffer(publicKey);
   const privateBuffer = stringDestinationToBuffer(privateKey);
 
-  // Parse the destination to get its byte length
-  const destination = new Destination(publicBuffer);
+  // The private key blob starts with the destination itself. Parse that to
+  // determine the destination length and verify it matches the public key.
+  const privateDestination = new Destination(privateBuffer);
   if (
-    destination.signingPublicKeyType !==
+    privateDestination.signingPublicKeyType !==
     SIGNING_PUBLIC_KEY_TYPE.EdDSA_SHA512_Ed25519
   ) {
     throw new Error(
-      `Unsupported signing key type ${destination.signingPublicKeyType}; expected Ed25519 (7)`,
+      `Unsupported signing key type ${privateDestination.signingPublicKeyType}; expected Ed25519 (7)`,
     );
   }
-  const destinationLength = destination.byteLength;
+  const publicDestination = new Destination(publicBuffer);
+  if (!privateDestination.buffer.equals(publicDestination.buffer)) {
+    throw new Error("Private key destination does not match public destination");
+  }
+  const destinationLength = privateDestination.byteLength;
 
   // The private key structure is:
   // [Destination][256-byte unused private key][Signing Private Key]
@@ -108,12 +117,21 @@ export function extractSigningPrivateKey(
   }
 
   // For Ed25519 (SIGNATURE_TYPE=7), the signing private key is 32 bytes
-  return Buffer.from(
+  const signingPrivateKey = Buffer.from(
     privateBuffer.subarray(
       signingKeyStart,
       signingKeyStart + signingKeyLength,
     ),
   );
+  const derivedPublicKey = Buffer.from(getPublicKey(signingPrivateKey)).toString(
+    "hex",
+  );
+  if (derivedPublicKey !== privateDestination.publicSigningKey) {
+    throw new Error(
+      "Signing private key does not match destination public key",
+    );
+  }
+  return signingPrivateKey;
 }
 
 type SessionType = "STREAM" | "DATAGRAM" | "RAW";

@@ -238,7 +238,7 @@ describe("SAM client with fake server", () => {
       );
       const stream = await withTimeout(
         streamSession.createStream({
-          destination: "DEST",
+          destination: "example.i2p",
           fromPort: 0,
           toPort: 0,
         }),
@@ -263,7 +263,7 @@ describe("SAM client with fake server", () => {
 
       const stream = await withTimeout(
         streamSession.createStream({
-          destination: "DEST",
+          destination: "example.i2p",
           fromPort: 0,
           toPort: 0,
         }),
@@ -797,13 +797,15 @@ describe("SAM client with fake server", () => {
       const { destination, privateSigningKey, publicSigningKey } =
         generateLocalDestination(SIGNING_PUBLIC_KEY_TYPE.EdDSA_SHA512_Ed25519);
       expect(publicSigningKey.byteLength).toBe(32);
-      const validPrivate = bufferDestinationToString(
-        Buffer.concat([
-          destination.buffer,
-          Buffer.alloc(256),
-          Buffer.from(privateSigningKey),
-        ]),
-      );
+      const makeBlob = (signingKey: Uint8Array, destBuffer = destination.buffer) =>
+        bufferDestinationToString(
+          Buffer.concat([
+            destBuffer,
+            Buffer.alloc(256),
+            Buffer.from(signingKey),
+          ]),
+        );
+      const validPrivate = makeBlob(privateSigningKey);
       expect(
         extractSigningPrivateKey(destination.string, validPrivate).equals(
           Buffer.from(privateSigningKey),
@@ -830,6 +832,40 @@ describe("SAM client with fake server", () => {
       expect(() =>
         extractSigningPrivateKey(dsaDestination.string, dsaPrivate),
       ).toThrow(/Ed25519|Unsupported/i);
+
+      const { destination: otherDestination } = generateLocalDestination(
+        SIGNING_PUBLIC_KEY_TYPE.EdDSA_SHA512_Ed25519,
+      );
+      expect(() =>
+        extractSigningPrivateKey(destination.string, validPrivate),
+      ).not.toThrow();
+      expect(() =>
+        extractSigningPrivateKey(otherDestination.string, validPrivate),
+      ).toThrow(/match/i);
+
+      const wrongSigningKey = makeBlob(Buffer.alloc(32, 1));
+      expect(() =>
+        extractSigningPrivateKey(destination.string, wrongSigningKey),
+      ).toThrow(/match/i);
+    });
+
+    it("rejects invalid non-hostname destinations before sending", async () => {
+      const sam = await startServer();
+      const primary = makePrimary(sam);
+      const streamSession = await withTimeout(
+        primary.getOrCreateSubsession("app", "STREAM"),
+      );
+
+      await expect(
+        streamSession.createStream({
+          destination: "not-a-destination",
+          fromPort: 0,
+          toPort: 0,
+        }),
+      ).rejects.toThrow(/invalid destination/i);
+      expect(
+        sam.commands.some((cmd) => cmd.name === "STREAM CONNECT"),
+      ).toBe(false);
     });
   });
 

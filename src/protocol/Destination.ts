@@ -133,24 +133,44 @@ export class Destination {
       throw new Error("Too few bytes to be a destination");
     }
     this.certType = dest.readUint8(CERT_TYPE_LOC) as DESTINATION_CERT_TYPE;
-    this.signingPublicKeyType =
-      DESTINATION_CERT_TYPE.KEY === this.certType
-        ? dest.readUInt16BE(SIGN_TYPE_LOC)
-        : 0;
-    this.cryptoPublicKeyType =
-      DESTINATION_CERT_TYPE.KEY === this.certType
-        ? dest.readUInt16BE(CRYPT_TYPE_LOC)
-        : 0;
+    if (this.certType === DESTINATION_CERT_TYPE.KEY) {
+      if (dest.byteLength < CRYPT_TYPE_LOC + 2) {
+        throw new Error(
+          `Destination buffer too short for KEY certificate: got ${dest.byteLength} bytes`,
+        );
+      }
+      this.signingPublicKeyType = dest.readUInt16BE(SIGN_TYPE_LOC);
+      this.cryptoPublicKeyType = dest.readUInt16BE(CRYPT_TYPE_LOC);
+    } else {
+      this.signingPublicKeyType = 0;
+      this.cryptoPublicKeyType = 0;
+    }
     const cryptoPublicKeyLength =
       CRYPTO_PUBLIC_KEY_LENGTHS[this.cryptoPublicKeyType];
     const signingPublicKeyLength =
       SIGNING_PUBLIC_KEY_LENGTHS[this.signingPublicKeyType];
+    if (!cryptoPublicKeyLength || !signingPublicKeyLength) {
+      throw new Error(
+        `Unsupported destination key types (signing=${this.signingPublicKeyType}, crypto=${this.cryptoPublicKeyType})`,
+      );
+    }
     const signingRemainder = signingPublicKeyLength - PARTIAL_SIGNIN_MAX;
     const publicKeyRemainder = cryptoPublicKeyLength - PARTIAL_CRYPTO_MAX;
     const padding = Math.max(
       0,
       CERT_TYPE_LOC - cryptoPublicKeyLength - signingPublicKeyLength,
     );
+    const computedLength =
+      cryptoPublicKeyLength +
+      padding +
+      signingPublicKeyLength +
+      3 +
+      (this.certType === DESTINATION_CERT_TYPE.KEY ? 4 : 0);
+    if (dest.byteLength < computedLength) {
+      throw new Error(
+        `Destination buffer too short: expected ${computedLength} bytes, got ${dest.byteLength}`,
+      );
+    }
     const publicSigningStartLoc =
       Math.min(cryptoPublicKeyLength, PARTIAL_CRYPTO_MAX) + padding;
     const publicSigningBuffer = Buffer.concat([
@@ -171,11 +191,7 @@ export class Destination {
         PUB_PADD_SIGN_LEN + signingRemainder + publicKeyRemainder,
       ),
     ]).toString("hex");
-    this.byteLength =
-      cryptoPublicKeyLength + padding + signingPublicKeyLength + 3;
-    if (this.certType === DESTINATION_CERT_TYPE.KEY) {
-      this.byteLength += 4;
-    }
+    this.byteLength = computedLength;
     this.str = bufferDestinationToString(dest.subarray(0, this.byteLength));
   }
 
