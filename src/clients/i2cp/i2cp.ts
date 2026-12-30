@@ -497,6 +497,7 @@ export class I2CPSession extends (EventEmitter as new () => TypedEmitter<Events>
   private streams: Record<number, I2CPSocket> = {};
 
   private socketConnected = false;
+  private socketReadBuffer: Buffer = Buffer.alloc(0);
 
   constructor(
     {
@@ -544,7 +545,7 @@ export class I2CPSession extends (EventEmitter as new () => TypedEmitter<Events>
     this.socket.on("error", (error) => {
       attemptReconnect();
     });
-    this.socket.on("data", this.routeMessage);
+    this.socket.on("data", (data) => this.handleSocketData(data));
     this.write(I2CP_PROTOCOL_VERSION_BYTE);
     this.write(createDateGetMessage(I2CP_VERSION));
   }
@@ -734,6 +735,23 @@ export class I2CPSession extends (EventEmitter as new () => TypedEmitter<Events>
     );
     this.write(sendMessage);
   };
+
+  private handleSocketData(data: Buffer) {
+    this.socketReadBuffer =
+      this.socketReadBuffer.length > 0
+        ? Buffer.concat([this.socketReadBuffer, data])
+        : Buffer.from(data);
+    while (this.socketReadBuffer.length >= 5) {
+      const bodyLength = this.socketReadBuffer.readUInt32BE(0);
+      const frameLength = 5 + bodyLength;
+      if (this.socketReadBuffer.length < frameLength) {
+        return;
+      }
+      const frame = this.socketReadBuffer.subarray(0, frameLength);
+      this.socketReadBuffer = this.socketReadBuffer.subarray(frameLength);
+      this.routeMessage(frame);
+    }
+  }
 
   private routeMessage = (data: Buffer) => {
     const decoded = decodeMessage(data);
