@@ -274,6 +274,14 @@ abstract class BaseSamSocket extends EventEmitter {
   private readBuffer: Buffer = Buffer.alloc(0);
   private pendingLookups = new Map<string, Set<PendingLookup>>();
   private staleLookups = new Map<string, StaleLookupEntry>();
+  private lookupCompletionWaiters = new Map<
+    string,
+    Array<{
+      resolve: () => void;
+      reject: (error: Error) => void;
+      timer: NodeJS.Timeout;
+    }>
+  >();
 
   constructor(
     {
@@ -399,6 +407,25 @@ abstract class BaseSamSocket extends EventEmitter {
         }
       }
     }
+    while (true) {
+      const existingPending = this.pendingLookups.get(name);
+      if (!existingPending) break;
+      if (
+        Array.from(existingPending).some(
+          (existing) => existing.includeOptions !== includeOptions,
+        )
+      ) {
+        await this.waitForLookupCompletion(name, timeoutMs);
+        if (!includeOptions && name !== "ME") {
+          const cached = cachedLookups.get(this.lookupCacheKey(name));
+          if (cached && cached.expiresAt > Date.now()) {
+            return cached.value;
+          }
+        }
+        continue;
+      }
+      break;
+    }
     return new Promise((resolve, reject) => {
       const pending: PendingLookup = {
         resolve,
@@ -447,9 +474,53 @@ abstract class BaseSamSocket extends EventEmitter {
     pendingForName.delete(pending);
     if (pendingForName.size === 0) {
       this.pendingLookups.delete(name);
+      this.notifyLookupCompletion(name);
       return true;
     }
     return false;
+  }
+
+  private waitForLookupCompletion(
+    name: string,
+    timeoutMs: number,
+  ): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const waiters = this.lookupCompletionWaiters.get(name) ?? [];
+      const waiter = {
+        resolve,
+        reject,
+        timer: setTimeout(() => {
+          const current = this.lookupCompletionWaiters.get(name);
+          if (current) {
+            const index = current.indexOf(waiter);
+            if (index !== -1) current.splice(index, 1);
+          }
+          reject(new Error(`NAMING LOOKUP timed out for ${name}`));
+        }, timeoutMs),
+      };
+      waiters.push(waiter);
+      this.lookupCompletionWaiters.set(name, waiters);
+    });
+  }
+
+  private notifyLookupCompletion(name: string) {
+    const waiters = this.lookupCompletionWaiters.get(name);
+    if (!waiters) return;
+    this.lookupCompletionWaiters.delete(name);
+    for (const waiter of waiters) {
+      clearTimeout(waiter.timer);
+      waiter.resolve();
+    }
+  }
+
+  private rejectLookupCompletionWaiters(error: Error) {
+    for (const waiters of this.lookupCompletionWaiters.values()) {
+      for (const waiter of waiters) {
+        clearTimeout(waiter.timer);
+        waiter.reject(error);
+      }
+    }
+    this.lookupCompletionWaiters.clear();
   }
 
   private addStaleLookup(name: string) {
@@ -496,6 +567,7 @@ abstract class BaseSamSocket extends EventEmitter {
       }
     }
     this.staleLookups.clear();
+    this.rejectLookupCompletionWaiters(error);
   }
 
   private handleNamingReply(msg: {
@@ -538,6 +610,7 @@ abstract class BaseSamSocket extends EventEmitter {
       return;
     }
     this.pendingLookups.delete(lookupKey);
+    this.notifyLookupCompletion(lookupKey);
     const lookupOptions: Record<string, string> = {};
     for (const [key, value] of Object.entries(
       msg.args as Record<string, string | undefined>,

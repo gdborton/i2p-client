@@ -1052,6 +1052,41 @@ describe("SAM client with fake server", () => {
       ).rejects.toThrow(/LEASESET_NOT_FOUND/);
     });
 
+    it("serializes lookups with conflicting OPTIONS flags for the same name", async () => {
+      const sam = await startServer();
+      const primary = makePrimary(sam);
+      const requests: (typeof sam.commands)[number][] = [];
+      sam.namingLookupHandler = (command, s) => {
+        requests.push(command);
+        if (requests.length === 1) {
+          setTimeout(() => {
+            s.respondToCommand(
+              command,
+              "NAMING REPLY RESULT=OK NAME=conflict.i2p VALUE=AAAA\n",
+            );
+          }, 10);
+        } else {
+          s.respondToCommand(
+            command,
+            "NAMING REPLY RESULT=OK NAME=conflict.i2p VALUE=BBBB OPTION:k=v\n",
+          );
+        }
+      };
+
+      const plain = primary.nameLookup("conflict.i2p");
+      const withOptions = primary.nameLookup("conflict.i2p", {
+        options: true,
+      });
+      expect(await withTimeout(plain)).toBe("AAAA");
+      expect(await withTimeout(withOptions)).toEqual({
+        destination: "BBBB",
+        options: { k: "v" },
+      });
+      expect(requests).toHaveLength(2);
+      expect(requests[0].line).not.toContain("OPTIONS=true");
+      expect(requests[1].line).toContain("OPTIONS=true");
+    });
+
     it("does not share cached lookups across different SAM servers", async () => {
       const sam1 = await startServer();
       const sam2 = await startServer();
