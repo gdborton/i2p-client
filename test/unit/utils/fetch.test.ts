@@ -23,21 +23,22 @@ const withTimeout = <T>(promise: Promise<T>, timeoutMs = 1000): Promise<T> => {
 };
 
 describe("createFetch with fake SAM server", () => {
-  let server: FakeSamServer | undefined;
+  let servers: FakeSamServer[] = [];
   let sessions: PrimarySession[] = [];
 
-  const setup = async () => {
-    server = await FakeSamServer.start();
+  const setup = async (timeoutMs?: number) => {
+    const sam = await FakeSamServer.start();
+    servers.push(sam);
     const primary = new PrimarySession({
-      host: server.host,
-      tcpPort: server.port,
-      udpPort: server.udpPort,
+      host: sam.host,
+      tcpPort: sam.port,
+      udpPort: sam.udpPort,
       publicKey: "public",
       privateKey: "private",
     });
     sessions.push(primary);
-    const fetchFn = await createFetch({ session: primary });
-    return { sam: server, fetchFn };
+    const fetchFn = await createFetch({ session: primary, timeoutMs });
+    return { sam, fetchFn };
   };
 
   afterEach(async () => {
@@ -47,10 +48,10 @@ describe("createFetch with fake SAM server", () => {
       } catch {}
     }
     sessions = [];
-    if (server) {
-      await server.close();
-      server = undefined;
+    for (const sam of servers) {
+      await sam.close();
     }
+    servers = [];
   });
 
   it("returns status, headers, and body", async () => {
@@ -135,7 +136,91 @@ describe("createFetch with fake SAM server", () => {
     expect(requestData).toContain("Connection: close");
   });
 
-  it("maps CANT_REACH_PEER to a 404 response", async () => {
+  it("sends body and headers from a Request input", async () => {
+    const { sam, fetchFn } = await setup();
+    sam.onStreamConnect = (connection, _command, s) => {
+      const response = Buffer.from(
+        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+      );
+      s.completeStreamConnect(
+        connection,
+        Buffer.concat([Buffer.from("STREAM STATUS RESULT=OK\n"), response]),
+      );
+    };
+
+    const request = new Request("http://example.i2p/from-request", {
+      method: "POST",
+      headers: { "X-Request": "yes" },
+      body: "request-body",
+    });
+    const response = await withTimeout(fetchFn(request));
+    expect(await response.text()).toBe("ok");
+    const requestData = (
+      await sam.waitForStreamData((_id, data) =>
+        data.toString().includes("/from-request"),
+      )
+    ).toString();
+    expect(requestData).toMatch(/^POST \/from-request HTTP\/1\.1\r\n/);
+    expect(requestData).toMatch(/X-Request: yes/i);
+    expect(requestData.endsWith("\r\n\r\nrequest-body")).toBe(true);
+  });
+
+  it("follows HTTP redirects", async () => {
+    const { sam, fetchFn } = await setup();
+    sam.onStreamConnect = (connection, command, s) => {
+      if (command.args.DESTINATION === "example.i2p") {
+        s.completeStreamConnect(
+          connection,
+          Buffer.from(
+            "STREAM STATUS RESULT=OK\nHTTP/1.1 302 Found\r\nLocation: http://target.i2p/final\r\nContent-Length: 0\r\n\r\n",
+          ),
+        );
+      } else {
+        s.completeStreamConnect(
+          connection,
+          Buffer.from(
+            "STREAM STATUS RESULT=OK\nHTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndone",
+          ),
+        );
+      }
+    };
+
+    const response = await withTimeout(fetchFn("http://example.i2p/start"));
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe("done");
+    const connects = sam.commands.filter(
+      (command) => command.name === "STREAM CONNECT",
+    );
+    expect(connects.map((cmd) => cmd.args.DESTINATION)).toEqual([
+      "example.i2p",
+      "target.i2p",
+    ]);
+  });
+
+  it("times out stalled requests", async () => {
+    const { sam, fetchFn } = await setup(50);
+    sam.onStreamConnect = () => {};
+
+    await expect(
+      withTimeout(fetchFn("http://example.i2p/slow"), 300),
+    ).rejects.toThrow(/request timed out after 50ms/i);
+  });
+
+  it("rejects https URLs instead of sending plain HTTP", async () => {
+    const { sam, fetchFn } = await setup();
+    sam.onStreamConnect = (connection, _command, s) => {
+      s.completeStreamConnect(connection);
+    };
+
+    await expect(
+      withTimeout(fetchFn("https://example.i2p/secure")),
+    ).rejects.toThrow(/https|TLS/i);
+    expect(
+      sam.commands.some((command) => command.name === "STREAM CONNECT"),
+    ).toBe(false);
+  });
+
+  it("rejects CANT_REACH_PEER as a network error", async () => {
     const { sam, fetchFn } = await setup();
     sam.onStreamConnect = (connection, _command, s) => {
       s.completeStreamConnect(
@@ -144,11 +229,12 @@ describe("createFetch with fake SAM server", () => {
       );
     };
 
-    const response = await withTimeout(fetchFn("http://example.i2p/"));
-    expect(response.status).toBe(404);
+    await expect(
+      withTimeout(fetchFn("http://example.i2p/")),
+    ).rejects.toThrow(/CANT_REACH_PEER/);
   });
 
-  it("maps TIMEOUT to a 408 response", async () => {
+  it("rejects TIMEOUT as a network error", async () => {
     const { sam, fetchFn } = await setup();
     sam.onStreamConnect = (connection, _command, s) => {
       s.completeStreamConnect(
@@ -157,8 +243,9 @@ describe("createFetch with fake SAM server", () => {
       );
     };
 
-    const response = await withTimeout(fetchFn("http://example.i2p/"));
-    expect(response.status).toBe(408);
+    await expect(
+      withTimeout(fetchFn("http://example.i2p/")),
+    ).rejects.toThrow(/TIMEOUT/);
   });
 
   it("rejects instead of hanging on unexpected errors", async () => {

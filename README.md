@@ -91,7 +91,7 @@ import { createFetch } from "i2p-client/utils/fetch";
 
 const fetch = await createFetch({ session: primarySession });
 
-await fetch("someAddress.i2p");
+await fetch("http://someAddress.i2p/");
 ```
 
 # I2CP
