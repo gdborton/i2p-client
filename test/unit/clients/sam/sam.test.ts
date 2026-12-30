@@ -558,6 +558,32 @@ describe("SAM client with fake server", () => {
       expect(new Set(addCommands.map((cmd) => cmd.args.ID)).size).toBe(2);
     });
 
+    it("allocates unique default listen ports for DATAGRAM and RAW subsessions", async () => {
+      const sam = await startServer();
+      const primary = makePrimary(sam);
+
+      await withTimeout(primary.getOrCreateSubsession("d1", "DATAGRAM"));
+      await withTimeout(primary.getOrCreateSubsession("d2", "DATAGRAM"));
+      await withTimeout(primary.getOrCreateSubsession("r1", "RAW"));
+      await withTimeout(primary.getOrCreateSubsession("r2", "RAW"));
+
+      const commands = sam.commands.filter(
+        (cmd) => cmd.name === "SESSION ADD",
+      );
+      const portsFor = (style: string) =>
+        commands
+          .filter((cmd) => cmd.args.STYLE === style)
+          .map(
+            (cmd) => cmd.args.LISTEN_PORT ?? cmd.args.FROM_PORT ?? "0",
+          );
+      const datagramPorts = portsFor("DATAGRAM");
+      const rawPorts = portsFor("RAW");
+      expect(new Set(datagramPorts).size).toBe(2);
+      expect(new Set(rawPorts).size).toBe(2);
+      expect(datagramPorts).toContain("0");
+      expect(rawPorts).toContain("0");
+    });
+
     it("rejects invalid session option keys", async () => {
       const sam = await startServer();
       expect(

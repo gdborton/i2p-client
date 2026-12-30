@@ -1703,7 +1703,7 @@ type Subsession = StreamSession | RepliableDatagramSession | RawDatagramSession;
 export class PrimarySession {
   private subsessionMap = new Map<string, Promise<Subsession>>();
   private subsessions = new Set<Subsession>();
-  private usedStreamPorts = new Set<number>();
+  private usedListenPorts = new Map<SessionType, Set<number>>();
   private controlSocket: ControlSocket;
   private sessionId: number;
   private closed = false;
@@ -1779,25 +1779,29 @@ export class PrimarySession {
     }
     let effectiveFromPort = fromPort;
     let allocatedPort = requestedPort;
-    if (type === "STREAM" && requestedPort === 0) {
-      if (this.usedStreamPorts.has(0)) {
-        let candidate = 60000;
-        while (this.usedStreamPorts.has(candidate) && candidate <= 65534) {
-          candidate++;
-        }
-        if (candidate > 65534) {
-          throw new Error("No available default STREAM listen ports");
-        }
-        effectiveFromPort = candidate;
-        allocatedPort = candidate;
+    let usedPortsForStyle = this.usedListenPorts.get(type);
+    if (!usedPortsForStyle) {
+      usedPortsForStyle = new Set<number>();
+      this.usedListenPorts.set(type, usedPortsForStyle);
+    }
+    if (requestedPort === 0 && usedPortsForStyle.has(0)) {
+      let candidate = 60000;
+      while (
+        (usedPortsForStyle.has(candidate) || candidate === 65534) &&
+        candidate <= 65534
+      ) {
+        candidate++;
       }
+      if (candidate > 65534) {
+        throw new Error("No available default listen ports");
+      }
+      effectiveFromPort = candidate;
+      allocatedPort = candidate;
     }
     if (requestedPort !== 0) {
       allocatedPort = requestedPort;
     }
-    if (type === "STREAM") {
-      this.usedStreamPorts.add(allocatedPort);
-    }
+    usedPortsForStyle.add(allocatedPort);
     const id =
       allocatedPort === 0
         ? `${applicationName}-${type}-${this.sessionId}`
@@ -1818,9 +1822,7 @@ export class PrimarySession {
       })
       .catch((error) => {
         this.subsessionMap.delete(cacheKey);
-        if (type === "STREAM") {
-          this.usedStreamPorts.delete(allocatedPort);
-        }
+        this.usedListenPorts.get(type)?.delete(allocatedPort);
         throw error;
       });
     this.subsessionMap.set(cacheKey, subsessionPromise);
@@ -1849,7 +1851,7 @@ export class PrimarySession {
       );
     }
     this.subsessionMap.clear();
-    this.usedStreamPorts.clear();
+    this.usedListenPorts.clear();
     this.controlSocket.close();
   }
 }
