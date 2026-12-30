@@ -502,6 +502,9 @@ export class I2CPSession extends (EventEmitter as new () => TypedEmitter<Events>
   private reconnectTimer: NodeJS.Timeout | null = null;
   private closed = false;
   private socketConfig?: { host: string; port: number };
+  private username?: string;
+  private password?: string;
+  private reconnectDelayMs: number;
 
   constructor(
     {
@@ -510,12 +513,14 @@ export class I2CPSession extends (EventEmitter as new () => TypedEmitter<Events>
       destination,
       username,
       password,
+      reconnectDelayMs = 5000,
     }: {
       i2cpPort: number;
       i2cpHost: string;
       destination?: LocalDestination;
       username?: string;
       password?: string;
+      reconnectDelayMs?: number;
     } = {
       i2cpPort: 7654,
       i2cpHost: "localhost",
@@ -528,6 +533,9 @@ export class I2CPSession extends (EventEmitter as new () => TypedEmitter<Events>
     ) {
       throw new Error("I2CP username and password must both be provided");
     }
+    this.username = username;
+    this.password = password;
+    this.reconnectDelayMs = reconnectDelayMs;
     this.destination = destination
       ? destination
       : generateLocalDestination(
@@ -542,9 +550,17 @@ export class I2CPSession extends (EventEmitter as new () => TypedEmitter<Events>
     this.socket.on("connect", () => {
       this.clearReconnectTimer();
       this.socketConnected = true;
+      this.sessionId = null;
+      this.socketReadBuffer = Buffer.alloc(0);
+      this.write(I2CP_PROTOCOL_VERSION_BYTE);
+      this.write(
+        createDateGetMessage(I2CP_VERSION, this.username, this.password),
+      );
     });
     this.socket.on("close", () => {
       this.socketConnected = false;
+      this.sessionId = null;
+      this.socketReadBuffer = Buffer.alloc(0);
       this.clearReconnectTimer();
       this.scheduleReconnect();
     });
@@ -553,8 +569,6 @@ export class I2CPSession extends (EventEmitter as new () => TypedEmitter<Events>
       this.scheduleReconnect();
     });
     this.socket.on("data", (data) => this.handleSocketData(data));
-    this.write(I2CP_PROTOCOL_VERSION_BYTE);
-    this.write(createDateGetMessage(I2CP_VERSION, username, password));
   }
 
   private clearReconnectTimer() {
@@ -570,7 +584,7 @@ export class I2CPSession extends (EventEmitter as new () => TypedEmitter<Events>
       this.reconnectTimer = null;
       if (this.closed || this.socketConnected) return;
       this.socket.connect(this.socketConfig!);
-    }, 5000);
+    }, this.reconnectDelayMs);
     this.reconnectTimer.unref?.();
   }
 

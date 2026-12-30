@@ -185,6 +185,41 @@ describe("I2CP session framing and lifecycle", () => {
     session = undefined;
   });
 
+  test("re-sends GetDate auth credentials after reconnecting", async () => {
+    const getDateBodies: Buffer[] = [];
+    const { port } = await startServer((frame, socket) => {
+      if (frame.type === 32) {
+        getDateBodies.push(frame.body);
+        const timestamp = Buffer.alloc(8);
+        timestamp.writeBigUInt64BE(BigInt(Date.now()), 0);
+        socket.write(createFrame(33, timestamp));
+      } else if (frame.type === 1) {
+        socket.write(createFrame(20, Buffer.from([0, 1, 1])));
+      }
+    });
+
+    session = new I2CPSession({
+      i2cpHost: "127.0.0.1",
+      i2cpPort: port,
+      username: "alice",
+      password: "secret",
+      reconnectDelayMs: 10,
+    });
+    await new Promise<void>((resolve) =>
+      session!.once("session_created", resolve),
+    );
+    expect(getDateBodies).toHaveLength(1);
+    sockets[0].destroy();
+    while (getDateBodies.length < 2) {
+      await sleep(5);
+    }
+    expect(getDateBodies[1].includes(Buffer.from("i2cp.username"))).toBe(
+      true,
+    );
+    expect(getDateBodies[1].includes(Buffer.from("alice"))).toBe(true);
+    expect(getDateBodies[1].includes(Buffer.from("secret"))).toBe(true);
+  });
+
   test("uses ECIES-X25519-only leaseSet encryption configuration", () => {
     const { destination } = generateLocalDestination(
       SIGNING_PUBLIC_KEY_TYPE.EdDSA_SHA512_Ed25519,
