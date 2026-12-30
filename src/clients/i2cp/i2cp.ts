@@ -515,7 +515,9 @@ export class I2CPSession extends (EventEmitter as new () => TypedEmitter<Events>
     super();
     this.destination = destination
       ? destination
-      : generateLocalDestination(SIGNING_PUBLIC_KEY_TYPE.DSA_SHA1).destination;
+      : generateLocalDestination(
+          SIGNING_PUBLIC_KEY_TYPE.EdDSA_SHA512_Ed25519,
+        ).destination;
     const socketConfig = {
       host: i2cpHost,
       port: i2cpPort,
