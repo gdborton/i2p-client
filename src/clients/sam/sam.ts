@@ -902,6 +902,11 @@ class ControlSocket extends BaseSamSocket {
   }
 }
 
+/**
+ * Base class for SAM stream sockets (STREAM CONNECT / STREAM ACCEPT).
+ * SAM has no TCP-style half-close: end() flushes writes and closes the SAM
+ * connection; destroy() aborts it.
+ */
 abstract class SamStream extends Duplex {
   protected host: string;
   protected port: number;

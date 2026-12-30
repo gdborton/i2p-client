@@ -86,6 +86,12 @@ streamSession.on("stream", (stream) => {
   stream.end();
 });
 
+// SAM streams are Node Duplex streams, but SAM has no TCP-style half-close:
+// stream.end() closes the whole SAM stream connection. Call stream.destroy()
+// to abort. PrimarySession.close() closes pending accepts, UDP sockets, and
+// the control socket; active streams are independent SAM sockets and should
+// be closed/destroyed explicitly by the application.
+
 // creating a `fetch` function that works with i2p without a proxy
 import { createFetch } from "i2p-client/utils/fetch";
 
