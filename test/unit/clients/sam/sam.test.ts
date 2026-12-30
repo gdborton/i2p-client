@@ -12,6 +12,7 @@ import {
 } from "../../../../src/protocol/Destination";
 import { bufferDestinationToString } from "../../../../src/utils/utils";
 import { FakeSamServer } from "../../../helpers/fake-sam-server";
+import { TEST_CERT, TEST_KEY } from "../../../helpers/test-cert";
 
 const withTimeout = <T>(promise: Promise<T>, timeoutMs = 500): Promise<T> => {
   return new Promise<T>((resolve, reject) => {
@@ -204,6 +205,29 @@ describe("SAM client with fake server", () => {
             user: "only-user",
           }),
       ).toThrow(/USER and PASSWORD/i);
+    });
+
+    it("connects over TLS when requested", async () => {
+      const sam = await FakeSamServer.startTls(TEST_CERT, TEST_KEY);
+      servers.push(sam);
+      const primary = new PrimarySession({
+        host: sam.host,
+        tcpPort: sam.port,
+        udpPort: sam.udpPort,
+        publicKey: "public",
+        privateKey: "private",
+        tls: { rejectUnauthorized: false },
+      });
+      sessions.push(primary);
+
+      const streamSession = await withTimeout(
+        primary.getOrCreateSubsession("app", "STREAM"),
+      );
+      expect(streamSession).toBeDefined();
+      const hello = await sam.waitForCommand(
+        (cmd) => cmd.name === "HELLO VERSION",
+      );
+      expect(hello.line).toContain("HELLO VERSION");
     });
 
     it("uses STYLE=MASTER for maximum router compatibility", async () => {

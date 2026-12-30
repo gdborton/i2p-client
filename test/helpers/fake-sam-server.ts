@@ -1,5 +1,6 @@
 import { EventEmitter } from "node:events";
 import net from "node:net";
+import tls from "node:tls";
 import dgram from "node:dgram";
 
 export type ParsedSamCommand = {
@@ -131,14 +132,31 @@ export class FakeSamServer extends EventEmitter {
   private pendingAccepts: PendingAccept[] = [];
   private forwardPorts = new Map<string, number>();
 
-  private constructor() {
+  private constructor(tlsOptions?: { key: string; cert: string }) {
     super();
-    this.tcpServer = net.createServer((socket) => this.handleConnection(socket));
+    if (tlsOptions) {
+      this.tcpServer = tls.createServer(tlsOptions, (socket) =>
+        this.handleConnection(socket as net.Socket),
+      );
+    } else {
+      this.tcpServer = net.createServer((socket) =>
+        this.handleConnection(socket),
+      );
+    }
     this.udpServer = dgram.createSocket("udp4");
   }
 
   public static async start(): Promise<FakeSamServer> {
     const server = new FakeSamServer();
+    await server.listen();
+    return server;
+  }
+
+  public static async startTls(
+    cert: string,
+    key: string,
+  ): Promise<FakeSamServer> {
+    const server = new FakeSamServer({ cert, key });
     await server.listen();
     return server;
   }
