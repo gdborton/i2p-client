@@ -2043,6 +2043,16 @@ export class PrimarySession {
     }
     const requestedPort = fromPort ?? 0;
     const { toPort, protocol, header } = options;
+    if (type === "RAW" && protocol !== undefined) {
+      if (
+        !Number.isInteger(protocol) ||
+        protocol < 0 ||
+        protocol > 255 ||
+        [6, 17, 19, 20].includes(protocol)
+      ) {
+        throw new Error(`Invalid RAW protocol value: ${protocol}`);
+      }
+    }
     const optionKey = [
       toPort ?? 0,
       protocol ?? 18,

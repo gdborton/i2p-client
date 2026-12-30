@@ -673,6 +673,21 @@ describe("SAM client with fake server", () => {
       expect(recreated).not.toBe(subsession);
     });
 
+    it("rejects forbidden RAW protocol values", async () => {
+      const sam = await startServer();
+      const primary = makePrimary(sam);
+      for (const protocol of [6, 17, 19, 20, 300]) {
+        await expect(
+          primary.getOrCreateSubsession("raw-bad", "RAW", undefined, {
+            protocol,
+          }),
+        ).rejects.toThrow(/Invalid RAW protocol/i);
+      }
+      expect(
+        sam.commands.some((cmd) => cmd.name === "SESSION ADD"),
+      ).toBe(false);
+    });
+
     it("rejects invalid session option keys", async () => {
       const sam = await startServer();
       expect(

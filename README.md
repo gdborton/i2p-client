@@ -21,10 +21,11 @@ const primarySession = new PrimarySession({
 // Datagram Sessions
 
 const listenPort = 14;
+const payload = Buffer.from("Hello World!");
+
 const datagramSession = await primarySession.getOrCreateSubsession(
   "my-application-name",
   "DATAGRAM",
-  samUdpPort,
   listenPort, // <-- optional: the i2p port to listen on for incoming DATAGRAM requests
 );
 
@@ -51,12 +52,10 @@ datagramSession.sendRepliableDatagram(
 const rawDatagramSession = await primarySession.getOrCreateSubsession(
   "raw1",
   "RAW",
-  13, // optional: the i2p port to list on for incoming RAW requests
+  13, // optional: the i2p port to listen on for incoming RAW requests
 );
 
 rawDatagramSession.on("rawDatagram", (payload: Buffer) => {});
-
-const payload = Buffer.from("Hello World!");
 
 rawDatagramSession.sendRawDatagram(
   destination.public, // base64 or base32 destination, router support varies base64 is safer
