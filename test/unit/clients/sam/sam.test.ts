@@ -170,6 +170,42 @@ describe("SAM client with fake server", () => {
       ).rejects.toThrow(/closed/i);
     });
 
+    it("sends escaped USER/PASSWORD credentials in HELLO", async () => {
+      const sam = await startServer();
+      const primary = new PrimarySession({
+        host: sam.host,
+        tcpPort: sam.port,
+        udpPort: sam.udpPort,
+        publicKey: "public",
+        privateKey: "private",
+        user: 'u"ser',
+        password: "p\\ass",
+      });
+      sessions.push(primary);
+      await withTimeout(primary.getOrCreateSubsession("app", "STREAM"));
+      const hello = await sam.waitForCommand(
+        (cmd) => cmd.name === "HELLO VERSION",
+      );
+      expect(hello.line).toContain(
+        'USER="u\\"ser" PASSWORD="p\\\\ass"',
+      );
+    });
+
+    it("requires USER and PASSWORD together", async () => {
+      const sam = await startServer();
+      expect(
+        () =>
+          new PrimarySession({
+            host: sam.host,
+            tcpPort: sam.port,
+            udpPort: sam.udpPort,
+            publicKey: "public",
+            privateKey: "private",
+            user: "only-user",
+          }),
+      ).toThrow(/USER and PASSWORD/i);
+    });
+
     it("uses STYLE=MASTER for maximum router compatibility", async () => {
       const sam = await startServer();
       const primary = makePrimary(sam);
@@ -555,6 +591,31 @@ describe("SAM client with fake server", () => {
           300,
         ),
       ).rejects.toThrow(/closed/i);
+    });
+
+    it("sends credentials in the HELLO for DEST GENERATE", async () => {
+      const sam = await startServer();
+      const { destination, privateKey } = makeDestinationReply();
+      sam.destGenerateHandler = (connection, _command, s) => {
+        s.writeToConnection(
+          connection,
+          `DEST REPLY PUB=${destination.string} PRIV=${privateKey}\n`,
+        );
+      };
+      await withTimeout(
+        generateDestination({
+          host: sam.host,
+          port: sam.port,
+          user: 'u"ser',
+          password: "p\\ass",
+        }),
+      );
+      const hello = await sam.waitForCommand(
+        (cmd) => cmd.name === "HELLO VERSION",
+      );
+      expect(hello.line).toContain(
+        'USER="u\\"ser" PASSWORD="p\\\\ass"',
+      );
     });
 
     it("rejects after the configured timeout", async () => {

@@ -2,6 +2,7 @@ import EventEmitter from "node:events";
 import { randomBytes } from "node:crypto";
 import { Socket } from "node:net";
 import dgram from "node:dgram";
+import { connect as tlsConnect, type ConnectionOptions } from "node:tls";
 
 // @ts-expect-error
 import split2 from "split2";
@@ -24,6 +25,16 @@ function addBase64Padding(str: string): string {
   if (remainder === 0) return str;
   return str + "=".repeat(4 - remainder);
 }
+
+function escapeSamValue(value: string): string {
+  return value.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+}
+
+export type SamConnectionOptions = {
+  user?: string;
+  password?: string;
+  tls?: boolean | ConnectionOptions;
+};
 
 function normalizeDestination(destination: string): string {
   if (typeof destination !== "string" || destination.length === 0) {
@@ -167,6 +178,9 @@ abstract class BaseSamSocket extends EventEmitter {
   protected host: string;
   protected port: number;
   static type: string;
+  private user?: string;
+  private password?: string;
+  private tls?: boolean | ConnectionOptions;
   private resolveHello?: () => void;
   private rejectHello?: (error: Error) => void;
   private readBuffer: Buffer = Buffer.alloc(0);
@@ -174,16 +188,39 @@ abstract class BaseSamSocket extends EventEmitter {
   private staleLookups = new Map<string, StaleLookupEntry>();
 
   constructor(
-    { host, port }: { host: string; port: number } = {
+    {
+      host,
+      port,
+      user,
+      password,
+      tls,
+    }: {
+      host: string;
+      port: number;
+    } & SamConnectionOptions = {
       host: "localhost",
       port: 7656,
     },
   ) {
     super();
+    if (
+      (user === undefined && password !== undefined) ||
+      (user !== undefined && password === undefined)
+    ) {
+      throw new Error("SAM USER and PASSWORD must both be provided");
+    }
     this.host = host;
     this.port = port;
+    this.user = user;
+    this.password = password;
+    this.tls = tls;
     this.hasStream = false;
-    this.socket = new Socket();
+    if (tls) {
+      const tlsOptions = typeof tls === "object" ? tls : {};
+      this.socket = tlsConnect({ host, port, ...tlsOptions });
+    } else {
+      this.socket = new Socket();
+    }
     this.helloCompleted = new Promise<void>((resolve, reject) => {
       this.resolveHello = resolve;
       this.rejectHello = reject;
@@ -212,11 +249,13 @@ abstract class BaseSamSocket extends EventEmitter {
       );
       this.emit("close");
     });
-    this.socket.connect({
-      port,
-      host,
-    });
-    this.socket.once("connect", () => {
+    if (!tls) {
+      this.socket.connect({
+        port,
+        host,
+      });
+    }
+    this.socket.once(tls ? "secureConnect" : "connect", () => {
       this.sendHello();
     });
   }
@@ -240,7 +279,11 @@ abstract class BaseSamSocket extends EventEmitter {
   }
 
   private sendHello() {
-    this.socket.write(Buffer.from("HELLO VERSION MIN=3.1 MAX=3.3\n"));
+    let hello = "HELLO VERSION MIN=3.1 MAX=3.3";
+    if (this.user !== undefined && this.password !== undefined) {
+      hello += ` USER="${escapeSamValue(this.user)}" PASSWORD="${escapeSamValue(this.password)}"`;
+    }
+    this.socket.write(Buffer.from(`${hello}\n`));
   }
 
   private lookupCacheKey(name: string): string {
@@ -565,6 +608,9 @@ class ControlSocket extends BaseSamSocket {
     primarySession,
     sessionOptions = {},
     timeoutMs = 5 * 60 * 1000,
+    user,
+    password,
+    tls,
   }: {
     host: string;
     port: number;
@@ -573,8 +619,8 @@ class ControlSocket extends BaseSamSocket {
     primarySession: PrimarySession;
     sessionOptions?: Record<string, string>;
     timeoutMs?: number;
-  }) {
-    super({ host, port });
+  } & SamConnectionOptions) {
+    super({ host, port, user, password, tls });
     this.sessionId = sessionId;
     this.privateKey = privateKey;
     this.primarySession = primarySession;
@@ -740,7 +786,13 @@ class ControlSocket extends BaseSamSocket {
               );
               break;
             case "STREAM":
-              resolve(new StreamSession({ ...opts, fromPort }));
+              resolve(
+                new StreamSession({
+                  ...opts,
+                  fromPort,
+                  ...this.primarySession.getConnectionOptions(),
+                }),
+              );
               break;
           }
         };
@@ -796,13 +848,16 @@ export class StreamAcceptSocket extends BaseSamSocket {
     port,
     sessionId,
     fromPort,
+    user,
+    password,
+    tls,
   }: {
     host: string;
     port: number;
     sessionId: string;
     fromPort?: number;
-  }) {
-    super({ host, port });
+  } & SamConnectionOptions) {
+    super({ host, port, user, password, tls });
     this.fromPort = fromPort || 0;
     this.helloCompleted
       .then(() => {
@@ -886,6 +941,9 @@ export class StreamSocket extends BaseSamSocket {
     toPort,
     destination,
     sessionId,
+    user,
+    password,
+    tls,
   }: {
     host: string;
     port: number;
@@ -893,9 +951,9 @@ export class StreamSocket extends BaseSamSocket {
     toPort: number;
     destination: string;
     sessionId: string;
-  }) {
+  } & SamConnectionOptions) {
     const normalizedDestination = normalizeDestination(destination);
-    super({ host, port });
+    super({ host, port, user, password, tls });
     this.helloCompleted
       .then(() => {
         this.socket.write(
@@ -928,23 +986,28 @@ export class StreamSession extends (EventEmitter as new () => TypedEmitter<Strea
   private accepting: boolean = false;
   private fromPort: number;
   private acceptingSockets = new Set<StreamAcceptSocket>();
+  private connectionOptions: SamConnectionOptions;
 
   constructor({
     host,
     port,
     id,
     fromPort,
+    user,
+    password,
+    tls,
   }: {
     host: string;
     port: number;
     id: string;
     fromPort?: number;
-  }) {
+  } & SamConnectionOptions) {
     super();
     this.host = host;
     this.port = port;
     this.id = id;
     this.fromPort = fromPort || 0;
+    this.connectionOptions = { user, password, tls };
     this.startAccepting();
   }
 
@@ -962,6 +1025,7 @@ export class StreamSession extends (EventEmitter as new () => TypedEmitter<Strea
         port: this.port,
         sessionId: this.id,
         fromPort: this.fromPort,
+        ...this.connectionOptions,
       });
       this.acceptingSockets.add(acceptSocket);
       let settled = false;
@@ -1020,6 +1084,7 @@ export class StreamSession extends (EventEmitter as new () => TypedEmitter<Strea
         toPort,
         destination,
         sessionId: this.id,
+        ...this.connectionOptions,
       });
       const cleanup = () => {
         socket.off("error", onError);
@@ -1346,6 +1411,7 @@ export class PrimarySession {
   private controlSocket: ControlSocket;
   private sessionId: number;
   private closed = false;
+  private connectionOptions: SamConnectionOptions;
   public udpPort: number;
 
   constructor({
@@ -1356,6 +1422,9 @@ export class PrimarySession {
     privateKey,
     options,
     timeoutMs,
+    user,
+    password,
+    tls,
   }: {
     host: string;
     tcpPort: number;
@@ -1364,9 +1433,10 @@ export class PrimarySession {
     privateKey: string;
     options?: Record<string, string>;
     timeoutMs?: number;
-  }) {
+  } & SamConnectionOptions) {
     this.sessionId = randomBytes(4).readUInt32BE(0);
     this.udpPort = udpPort;
+    this.connectionOptions = { user, password, tls };
     if (options) {
       for (const key of Object.keys(options)) {
         if (!key || /[\s"\\=]/.test(key)) {
@@ -1382,6 +1452,9 @@ export class PrimarySession {
       primarySession: this,
       sessionOptions: options,
       timeoutMs,
+      user,
+      password,
+      tls,
     });
   }
 
@@ -1464,6 +1537,10 @@ export class PrimarySession {
     return this.controlSocket.performNameLookup(name, timeoutMs);
   }
 
+  public getConnectionOptions(): SamConnectionOptions {
+    return this.connectionOptions;
+  }
+
   public close() {
     if (this.closed) return;
     this.closed = true;
@@ -1491,12 +1568,31 @@ export const generateDestination = async (
     host?: string;
     port?: number;
     timeoutMs?: number;
-  } = {},
+  } & SamConnectionOptions = {},
 ): Promise<DestinationConfig> => {
-  const { host = "127.0.0.1", port = 7656, timeoutMs = 10_000 } = options;
+  const {
+    host = "127.0.0.1",
+    port = 7656,
+    timeoutMs = 10_000,
+    user,
+    password,
+    tls,
+  } = options;
+  if (
+    (user === undefined && password !== undefined) ||
+    (user !== undefined && password === undefined)
+  ) {
+    throw new Error("SAM USER and PASSWORD must both be provided");
+  }
 
   return new Promise((resolve, reject) => {
-    const socket = new Socket();
+    const socket: Socket = tls
+      ? tlsConnect({
+          host,
+          port,
+          ...(typeof tls === "object" ? tls : {}),
+        })
+      : new Socket();
     let done = false;
     let timer: NodeJS.Timeout | undefined;
 
@@ -1604,8 +1700,22 @@ export const generateDestination = async (
       }
     });
 
-    socket.connect(port, host, () => {
-      socket.write("HELLO VERSION MIN=3.1 MAX=3.3\n");
-    });
+    if (tls) {
+      socket.once("secureConnect", () => {
+        let hello = "HELLO VERSION MIN=3.1 MAX=3.3";
+        if (user !== undefined && password !== undefined) {
+          hello += ` USER="${escapeSamValue(user)}" PASSWORD="${escapeSamValue(password)}"`;
+        }
+        socket.write(`${hello}\n`);
+      });
+    } else {
+      socket.connect(port, host, () => {
+        let hello = "HELLO VERSION MIN=3.1 MAX=3.3";
+        if (user !== undefined && password !== undefined) {
+          hello += ` USER="${escapeSamValue(user)}" PASSWORD="${escapeSamValue(password)}"`;
+        }
+        socket.write(`${hello}\n`);
+      });
+    }
   });
 };
