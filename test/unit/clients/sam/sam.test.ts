@@ -1072,6 +1072,254 @@ describe("SAM client with fake server", () => {
       stream.destroy();
     });
 
+    it("preserves order for multiple writes queued before stream ready", async () => {
+      const sam = await startServer();
+      sam.onStreamConnect = (connection, _command, s) => {
+        setTimeout(() => s.completeStreamConnect(connection), 10);
+      };
+      const stream = new StreamSocket({
+        host: sam.host,
+        port: sam.port,
+        fromPort: 0,
+        toPort: 0,
+        destination: "example.i2p",
+        sessionId: "queued-writes",
+      });
+      const firstCallback = new Promise<void>((resolve, reject) => {
+        stream.write(Buffer.from("one"), (error?: Error | null) =>
+          error ? reject(error) : resolve(),
+        );
+      });
+      const secondCallback = new Promise<void>((resolve, reject) => {
+        stream.write(Buffer.from("two"), (error?: Error | null) =>
+          error ? reject(error) : resolve(),
+        );
+      });
+      const dataPromise = sam.waitForStreamData((_id, data) =>
+        data.toString().includes("onetwo"),
+      );
+      await withTimeout(Promise.all([firstCallback, secondCallback]));
+      const data = await withTimeout(dataPromise);
+      expect(data.toString()).toBe("onetwo");
+      stream.destroy();
+    });
+
+    it("waits for drain under write backpressure", async () => {
+      const sam = await startServer();
+      let serverConnection:
+        | {
+            socket: {
+              pause(): void;
+              resume(): void;
+            };
+          }
+        | undefined;
+      sam.onStreamConnect = (connection, _command, s) => {
+        serverConnection = connection;
+        s.completeStreamConnect(connection);
+        connection.socket.pause();
+      };
+      const stream = new StreamSocket({
+        host: sam.host,
+        port: sam.port,
+        fromPort: 0,
+        toPort: 0,
+        destination: "example.i2p",
+        sessionId: "drain-test",
+      });
+      await withTimeout(
+        new Promise<void>((resolve) => stream.once("stream", resolve)),
+      );
+      const chunk = Buffer.alloc(64 * 1024, 0x61);
+      let writtenChunks = 0;
+      let sawBackpressure = false;
+      for (let i = 0; i < 512; i++) {
+        const ok = stream.write(chunk);
+        writtenChunks++;
+        if (!ok) {
+          sawBackpressure = true;
+          break;
+        }
+      }
+      expect(sawBackpressure).toBe(true);
+      const drainPromise = new Promise<void>((resolve) =>
+        stream.once("drain", () => resolve()),
+      );
+      setTimeout(() => serverConnection!.socket.resume(), 20);
+      await withTimeout(drainPromise, 3000);
+      await withTimeout(
+        new Promise<void>((resolve, reject) => {
+          const check = () => {
+            const totalBytes = sam.streamData.reduce(
+              (sum, entry) => sum + entry.data.byteLength,
+              0,
+            );
+            if (totalBytes >= writtenChunks * chunk.byteLength) {
+              resolve();
+            } else {
+              setTimeout(check, 10);
+            }
+          };
+          setTimeout(() => reject(new Error("Timed out draining data")), 3000);
+          check();
+        }),
+        3500,
+      );
+      stream.destroy();
+    });
+
+    it("supports TLS for stream CONNECT and ACCEPT", async () => {
+      const sam = await FakeSamServer.startTls(TEST_CERT, TEST_KEY);
+      servers.push(sam);
+      sam.onStreamConnect = (connection, _command, s) => {
+        s.completeStreamConnect(
+          connection,
+          Buffer.from("STREAM STATUS RESULT=OK\nhello-tls"),
+        );
+      };
+      const primary = new PrimarySession({
+        host: sam.host,
+        tcpPort: sam.port,
+        udpPort: sam.udpPort,
+        privateKey: "private",
+        tls: { rejectUnauthorized: false },
+      });
+      sessions.push(primary);
+      const streamSession = await withTimeout(
+        primary.getOrCreateSubsession("app", "STREAM"),
+      );
+      const stream = await withTimeout(
+        streamSession.createStream({
+          destination: "example.i2p",
+          fromPort: 0,
+          toPort: 0,
+        }),
+      );
+      const data = await withTimeout(
+        new Promise<Buffer>((resolve) => {
+          stream.once("data", (chunk: Buffer) => resolve(chunk));
+        }),
+      );
+      expect(data.toString()).toBe("hello-tls");
+      stream.destroy();
+
+      const accept = new StreamAcceptSocket({
+        host: sam.host,
+        port: sam.port,
+        sessionId: "tls-accept",
+        fromPort: 0,
+        tls: { rejectUnauthorized: false },
+      });
+      sockets.push(accept);
+      const pending = await sam.waitForPendingAccept("tls-accept");
+      const acceptData = new Promise<Buffer>((resolve) => {
+        accept.once("data", (chunk: Buffer) => resolve(chunk));
+      });
+      sam.completeStreamAccept(
+        pending.connection,
+        "DEST FROM_PORT=0 TO_PORT=0\naccepted-tls",
+      );
+      expect((await withTimeout(acceptData)).toString()).toBe("accepted-tls");
+    });
+
+    it("pauses and resumes readable stream data", async () => {
+      const sam = await startServer();
+      let serverConnection:
+        | { socket: { write(data: string | Buffer): void } }
+        | undefined;
+      sam.onStreamConnect = (connection, _command, s) => {
+        serverConnection = connection;
+        s.completeStreamConnect(connection);
+      };
+      const primary = makePrimary(sam);
+      const streamSession = await withTimeout(
+        primary.getOrCreateSubsession("app", "STREAM"),
+      );
+      const stream = await withTimeout(
+        streamSession.createStream({
+          destination: "example.i2p",
+          fromPort: 0,
+          toPort: 0,
+        }),
+      );
+      const chunks: string[] = [];
+      stream.on("data", (chunk: Buffer) => chunks.push(chunk.toString()));
+      stream.pause();
+      serverConnection!.socket.write("paused-data");
+      await sleep(30);
+      expect(chunks.join("")).toBe("");
+      stream.resume();
+      await withTimeout(
+        new Promise<void>((resolve) => {
+          const check = () => {
+            if (chunks.join("").includes("paused-data")) resolve();
+            else setTimeout(check, 5);
+          };
+          check();
+        }),
+      );
+      expect(chunks.join("")).toBe("paused-data");
+      stream.destroy();
+    });
+
+    it("emits finish, end, and close in order after end()", async () => {
+      const sam = await startServer();
+      const stream = new StreamSocket({
+        host: sam.host,
+        port: sam.port,
+        fromPort: 0,
+        toPort: 0,
+        destination: "example.i2p",
+        sessionId: "end-order",
+      });
+      await withTimeout(
+        new Promise<void>((resolve) => stream.once("stream", resolve)),
+      );
+      const events: string[] = [];
+      stream.on("finish", () => events.push("finish"));
+      stream.on("end", () => events.push("end"));
+      const closed = new Promise<void>((resolve) => {
+        stream.once("close", () => {
+          events.push("close");
+          resolve();
+        });
+      });
+      stream.resume();
+      stream.end(Buffer.from("bye"));
+      await withTimeout(closed);
+      expect(events).toEqual(["finish", "end", "close"]);
+    });
+
+    it("retries ACCEPT after a wrong-port destination line", async () => {
+      const sam = await startServer();
+      const primary = makePrimary(sam);
+      const streamSession = await withTimeout(
+        primary.getOrCreateSubsession("app", "STREAM", 13),
+      );
+      const firstPending = await sam.waitForPendingAccept();
+      const receivedStreams = new Promise<StreamAcceptSocket>((resolve) => {
+        streamSession.once("stream", resolve);
+      });
+      sam.completeStreamAccept(
+        firstPending.connection,
+        "DEST FROM_PORT=0 TO_PORT=14\nwrong",
+      );
+      const secondPending = await sam.waitForPendingAccept(undefined, 2500);
+      sam.completeStreamAccept(
+        secondPending.connection,
+        "DEST FROM_PORT=0 TO_PORT=13\nright",
+      );
+      const accepted = await withTimeout(receivedStreams, 2500);
+      const data = await withTimeout(
+        new Promise<Buffer>((resolve) => {
+          accepted.once("data", (chunk: Buffer) => resolve(chunk));
+        }),
+      );
+      expect(accepted.getDestination()).toBe("DEST");
+      expect(data.toString()).toBe("right");
+      accepted.destroy();
+    });
+
     it("supports pipe() with backpressure-compatible writes", async () => {
       const sam = await startServer();
       const streamSession = await withTimeout(
