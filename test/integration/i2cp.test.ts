@@ -2,14 +2,16 @@ import { describe, it, beforeAll, expect } from "vitest";
 import { isTcpPortOpen } from "./test-utils";
 import { I2CPSession } from "../../src/clients/i2cp/i2cp";
 
-describe(
+const i2cpPort = 7654;
+const i2cpAvailable = await isTcpPortOpen(i2cpPort);
+
+describe.skipIf(!i2cpAvailable)(
   "I2CP",
   {
     timeout: 20_000,
     retry: 3,
   },
   () => {
-    const i2cpPort = 7654;
     let session1: I2CPSession;
     let session2: I2CPSession;
     let port1: ReturnType<typeof session1.connect>;
@@ -17,8 +19,7 @@ describe(
 
     beforeAll(async () => {
       // ensure that i2cp is listening
-      const i2cpListening = await isTcpPortOpen(i2cpPort);
-      if (!i2cpListening) {
+      if (!i2cpAvailable) {
         throw new Error(`I2CP is not listening on port ${i2cpPort}`);
       }
       session1 = new I2CPSession({

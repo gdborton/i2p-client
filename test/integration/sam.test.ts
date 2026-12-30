@@ -7,18 +7,18 @@ import {
 import { isTcpPortOpen, isUdpPortOpen } from "./test-utils";
 
 const WAIT_FOR_DATAGRAM_TIMEOUT = 5_000;
+const samHost = "127.0.0.1";
+const samTcpPort = 7656;
+const samUdpPort = 7655;
+const samAvailable = await isTcpPortOpen(samTcpPort, samHost);
 
-describe(
+describe.skipIf(!samAvailable)(
   "SAM",
   {
     timeout: 40_000,
     retry: 3, // ideally we don't need this, I don't seem to need it on local, but GH is sporadically failing
   },
   () => {
-    const samHost = "127.0.0.1";
-    const samTcpPort = 7656;
-    const samUdpPort = 7655;
-
     beforeAll(async () => {
       // Check required ports
       const tcpOpen = await isTcpPortOpen(samTcpPort, samHost);
