@@ -389,7 +389,10 @@ describe("SAM client with fake server", () => {
 
       sam.writeToConnection(pending.connection, "DEST FROM_PORT=0 ");
       await sleep(20);
-      sam.writeToConnection(pending.connection, "TO_PORT=0\nhello");
+      sam.completeStreamAccept(
+        pending.connection,
+        "TO_PORT=0\nhello",
+      );
 
       await withTimeout(streamPromise);
       expect(accept.getDestination()).toBe("DEST");
@@ -417,7 +420,7 @@ describe("SAM client with fake server", () => {
         accept.once("stream", () => resolve());
       });
 
-      sam.writeToConnection(
+      sam.completeStreamAccept(
         pending.connection,
         "DEST FROM_PORT=0 TO_PORT=0\nhello",
       );
@@ -447,7 +450,7 @@ describe("SAM client with fake server", () => {
         });
       });
 
-      sam.writeToConnection(
+      sam.completeStreamAccept(
         pending.connection,
         "DEST FROM_PORT=0 TO_PORT=0\nhello",
       );
@@ -1080,7 +1083,7 @@ describe("SAM client with fake server", () => {
       });
       sockets.push(accept);
       const pending = await sam.waitForPendingAccept("async-iter");
-      sam.writeToConnection(
+      sam.completeStreamAccept(
         pending.connection,
         "DEST FROM_PORT=0 TO_PORT=0\nhello",
       );

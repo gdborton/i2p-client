@@ -297,7 +297,8 @@ export class FakeSamServer extends EventEmitter {
       }
       case "STREAM ACCEPT": {
         respond("STREAM STATUS RESULT=OK\n");
-        connection.streamMode = true;
+        // Per SAM v3, the socket is still in control/command state until the
+        // destination line is sent for the accepted connection.
         const pending = {
           connection,
           sessionId: command.args.ID ?? "",
@@ -366,6 +367,14 @@ export class FakeSamServer extends EventEmitter {
   ): void {
     connection.streamMode = true;
     this.writeToConnection(connection, rawReply);
+  }
+
+  public completeStreamAccept(
+    connection: FakeSamConnection,
+    destinationLineAndPayload: string | Buffer,
+  ): void {
+    this.writeToConnection(connection, destinationLineAndPayload);
+    connection.streamMode = true;
   }
 
   public takePendingAccept(sessionId?: string): PendingAccept | undefined {
