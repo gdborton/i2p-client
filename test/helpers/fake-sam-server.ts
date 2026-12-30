@@ -81,6 +81,14 @@ export class FakeSamServer extends EventEmitter {
   public sessionAddResult = "OK";
   public sessionAddMessage: string | undefined;
 
+  public onSessionCreate:
+    | ((
+        command: ParsedSamCommand,
+        connection: FakeSamConnection,
+        server: FakeSamServer,
+      ) => boolean | void)
+    | undefined;
+
   public onSessionAdd:
     | ((
         command: ParsedSamCommand,
@@ -228,6 +236,10 @@ export class FakeSamServer extends EventEmitter {
         return;
       }
       case "SESSION CREATE": {
+        if (this.onSessionCreate) {
+          const handled = this.onSessionCreate(command, connection, this);
+          if (handled === false) return;
+        }
         const message = this.sessionCreateMessage
           ? ` MESSAGE="${this.sessionCreateMessage}"`
           : "";

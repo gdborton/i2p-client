@@ -117,6 +117,59 @@ describe("SAM client with fake server", () => {
       ).toBe(true);
     });
 
+    it("allows retrying SESSION CREATE after a failure", async () => {
+      const sam = await startServer();
+      sam.sessionCreateResult = "I2P_ERROR";
+      sam.sessionCreateMessage = "temporary";
+      const primary = makePrimary(sam);
+
+      await expect(
+        withTimeout(primary.getOrCreateSubsession("app", "STREAM")),
+      ).rejects.toThrow(/I2P_ERROR|temporary/i);
+
+      sam.sessionCreateResult = "OK";
+      sam.sessionCreateMessage = undefined;
+      const streamSession = await withTimeout(
+        primary.getOrCreateSubsession("app", "STREAM"),
+      );
+      expect(streamSession).toBeDefined();
+      const createCommands = sam.commands.filter(
+        (cmd) => cmd.name === "SESSION CREATE",
+      );
+      expect(createCommands).toHaveLength(2);
+    });
+
+    it("times out SESSION CREATE instead of hanging forever", async () => {
+      const sam = await startServer();
+      sam.onSessionCreate = () => false;
+      const primary = new PrimarySession({
+        host: sam.host,
+        tcpPort: sam.port,
+        udpPort: sam.udpPort,
+        publicKey: "public",
+        privateKey: "private",
+        timeoutMs: 50,
+      });
+      sessions.push(primary);
+
+      await expect(
+        withTimeout(primary.getOrCreateSubsession("app", "STREAM"), 400),
+      ).rejects.toThrow(/SESSION CREATE timed out/i);
+    });
+
+    it("rejects SESSION CREATE when the control socket closes", async () => {
+      const sam = await startServer();
+      sam.onSessionCreate = (_command, connection) => {
+        connection.socket.end();
+        return false;
+      };
+      const primary = makePrimary(sam);
+
+      await expect(
+        withTimeout(primary.getOrCreateSubsession("app", "STREAM"), 400),
+      ).rejects.toThrow(/closed/i);
+    });
+
     it("uses STYLE=MASTER for maximum router compatibility", async () => {
       const sam = await startServer();
       const primary = makePrimary(sam);
@@ -131,6 +184,52 @@ describe("SAM client with fake server", () => {
   });
 
   describe("stream connection framing", () => {
+    it("rejects createStream when the SAM socket closes without STREAM STATUS", async () => {
+      const sam = await startServer();
+      sam.onStreamConnect = (connection) => {
+        connection.socket.end();
+      };
+      const primary = makePrimary(sam);
+      const streamSession = await withTimeout(
+        primary.getOrCreateSubsession("app", "STREAM"),
+      );
+
+      await expect(
+        withTimeout(
+          streamSession.createStream({
+            destination: "example.i2p",
+            fromPort: 0,
+            toPort: 0,
+          }),
+          400,
+        ),
+      ).rejects.toThrow(/closed|STREAM/i);
+    });
+
+    it("includes MESSAGE in STREAM STATUS errors", async () => {
+      const sam = await startServer();
+      sam.onStreamConnect = (connection, _command, s) => {
+        s.completeStreamConnect(
+          connection,
+          'STREAM STATUS RESULT=I2P_ERROR MESSAGE="boom detail"\n',
+        );
+      };
+      const primary = makePrimary(sam);
+      const streamSession = await withTimeout(
+        primary.getOrCreateSubsession("app", "STREAM"),
+      );
+
+      await expect(
+        withTimeout(
+          streamSession.createStream({
+            destination: "example.i2p",
+            fromPort: 0,
+            toPort: 0,
+          }),
+        ),
+      ).rejects.toThrow(/boom detail/);
+    });
+
     it("does not send QUIT bytes into an established stream", async () => {
       const sam = await startServer();
       const primary = makePrimary(sam);

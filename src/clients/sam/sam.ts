@@ -474,8 +474,14 @@ abstract class BaseSamSocket extends EventEmitter {
         this.hasStream = true;
         this.emit("stream");
       } else {
+        const message =
+          "MESSAGE" in msg.args && msg.args.MESSAGE
+            ? ` (${msg.args.MESSAGE})`
+            : "";
         this.emitError(
-          new Error(`${SamReplies.REPLY_STREAM}: ${msg.args.RESULT}`),
+          new Error(
+            `${SamReplies.REPLY_STREAM}: ${msg.args.RESULT}${message}`,
+          ),
         );
       }
     } else if (msg.type === SamReplies.REPLY_SESSION) {
@@ -530,6 +536,7 @@ class ControlSocket extends BaseSamSocket {
   private sessionId: number;
   private primarySession: PrimarySession;
   private sessionOptions: Record<string, string>;
+  private sessionTimeoutMs: number;
   private commandQueue: Promise<void> = Promise.resolve();
   static type = "CONTROL";
   constructor({
@@ -539,6 +546,7 @@ class ControlSocket extends BaseSamSocket {
     privateKey,
     primarySession,
     sessionOptions = {},
+    timeoutMs = 5 * 60 * 1000,
   }: {
     host: string;
     port: number;
@@ -546,12 +554,14 @@ class ControlSocket extends BaseSamSocket {
     privateKey: string;
     primarySession: PrimarySession;
     sessionOptions?: Record<string, string>;
+    timeoutMs?: number;
   }) {
     super({ host, port });
     this.sessionId = sessionId;
     this.privateKey = privateKey;
     this.primarySession = primarySession;
     this.sessionOptions = sessionOptions;
+    this.sessionTimeoutMs = timeoutMs;
   }
 
   private enqueue<T>(operation: () => Promise<T>): Promise<T> {
@@ -574,11 +584,14 @@ class ControlSocket extends BaseSamSocket {
         `SAM bridge version ${this.negotiatedVersion} does not support PRIMARY/MASTER sessions`,
       );
     }
-    this.primarySessionCreatedProm = new Promise((resolve, reject) => {
+    const creationPromise = new Promise<void>((resolve, reject) => {
+      let timer: NodeJS.Timeout | undefined;
       const cleanup = () => {
         this.off("session", onSession);
         this.off("sessionError", onSessionError);
         this.off("error", onError);
+        this.off("close", onClose);
+        if (timer) clearTimeout(timer);
       };
       const onSession = () => {
         cleanup();
@@ -592,9 +605,20 @@ class ControlSocket extends BaseSamSocket {
         cleanup();
         reject(err);
       };
+      const onClose = () => {
+        cleanup();
+        reject(
+          new Error("SAM control connection closed during SESSION CREATE"),
+        );
+      };
       this.once("session", onSession);
       this.once("sessionError", onSessionError);
       this.once("error", onError);
+      this.once("close", onClose);
+      timer = setTimeout(() => {
+        cleanup();
+        reject(new Error("SESSION CREATE timed out"));
+      }, this.sessionTimeoutMs);
       // MASTER is understood by both Java I2P and i2pd (PRIMARY is not
       // supported by i2pd as of 2.56).
       const sessionOptions: Record<string, string> = {
@@ -619,6 +643,10 @@ class ControlSocket extends BaseSamSocket {
         ].join(" ") + "\n",
       );
     });
+    this.primarySessionCreatedProm = creationPromise.catch((error) => {
+      this.primarySessionCreatedProm = undefined;
+      throw error;
+    });
     return this.primarySessionCreatedProm;
   }
 
@@ -642,6 +670,7 @@ class ControlSocket extends BaseSamSocket {
       }
       const listenUdpPort = forwardSocket ? forwardSocket.port : 0;
       return new Promise<Subsession>((resolve, reject) => {
+        let timer: NodeJS.Timeout | undefined;
         const cleanupSocket = () => {
           if (!forwardSocket) return;
           forwardSocket.detachPendingListener();
@@ -654,6 +683,8 @@ class ControlSocket extends BaseSamSocket {
           this.off("session", onSession);
           this.off("sessionError", onSessionError);
           this.off("error", onError);
+          this.off("close", onClose);
+          if (timer) clearTimeout(timer);
         };
         const fail = (err: Error) => {
           cleanup();
@@ -701,9 +732,18 @@ class ControlSocket extends BaseSamSocket {
         const onError = (err: Error) => {
           fail(err);
         };
+        const onClose = () => {
+          fail(
+            new Error("SAM control connection closed during SESSION ADD"),
+          );
+        };
         this.once("session", onSession);
         this.once("sessionError", onSessionError);
         this.once("error", onError);
+        this.once("close", onClose);
+        timer = setTimeout(() => {
+          fail(new Error("SESSION ADD timed out"));
+        }, this.sessionTimeoutMs);
         const sessionArgs = ["SESSION ADD", `STYLE=${style}`, `ID=${id}`];
         if (fromPort) sessionArgs.push(`FROM_PORT=${fromPort}`);
         if (toPort) sessionArgs.push(`TO_PORT=${toPort}`);
@@ -925,7 +965,7 @@ export class StreamSession extends (EventEmitter as new () => TypedEmitter<Strea
     this.removeAllListeners();
   }
 
-  public async createStream({
+  public createStream({
     destination,
     fromPort,
     toPort,
@@ -935,6 +975,7 @@ export class StreamSession extends (EventEmitter as new () => TypedEmitter<Strea
     toPort: number;
   }): Promise<StreamSocket> {
     return new Promise((resolve, reject) => {
+      let settled = false;
       const socket = new StreamSocket({
         host: this.host,
         port: this.port,
@@ -943,12 +984,34 @@ export class StreamSession extends (EventEmitter as new () => TypedEmitter<Strea
         destination,
         sessionId: this.id,
       });
-      socket.once("error", (err: Error) => {
+      const cleanup = () => {
+        socket.off("error", onError);
+        socket.off("stream", onStream);
+        socket.off("close", onClose);
+      };
+      const onError = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
         reject(err);
-      });
-      socket.once("stream", () => {
+      };
+      const onStream = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
         resolve(socket);
-      });
+      };
+      const onClose = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(
+          new Error("SAM stream connection closed before STREAM STATUS"),
+        );
+      };
+      socket.once("error", onError);
+      socket.once("stream", onStream);
+      socket.once("close", onClose);
     });
   }
 }
@@ -1254,6 +1317,7 @@ export class PrimarySession {
     publicKey,
     privateKey,
     options,
+    timeoutMs,
   }: {
     host: string;
     tcpPort: number;
@@ -1261,6 +1325,7 @@ export class PrimarySession {
     publicKey: string;
     privateKey: string;
     options?: Record<string, string>;
+    timeoutMs?: number;
   }) {
     this.sessionId = randomBytes(4).readUInt32BE(0);
     this.udpPort = udpPort;
@@ -1271,6 +1336,7 @@ export class PrimarySession {
       privateKey,
       primarySession: this,
       sessionOptions: options,
+      timeoutMs,
     });
   }
 
