@@ -1510,6 +1510,8 @@ export class StreamSession extends (EventEmitter as new () => TypedEmitter<Strea
   }
 
   public closeLocal() {
+    this.closed = true;
+    this.closeHandler = undefined;
     this.accepting = false;
     for (const socket of this.acceptingSockets) {
       try {
@@ -1809,6 +1811,8 @@ export class RawDatagramSession extends (EventEmitter as new () => TypedEmitter<
   }
 
   public closeLocal() {
+    this.closed = true;
+    this.closeHandler = undefined;
     this.datagramServer.close();
     try {
       this.socket.close();
@@ -1906,6 +1910,8 @@ export class RepliableDatagramSession extends (EventEmitter as new () => TypedEm
   }
 
   public closeLocal() {
+    this.closed = true;
+    this.closeHandler = undefined;
     this.datagramServer.close();
     try {
       this.socket.close();

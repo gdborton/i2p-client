@@ -642,6 +642,37 @@ describe("SAM client with fake server", () => {
       expect(addCommands).toHaveLength(2);
     });
 
+    it("does not send SESSION REMOVE after PrimarySession.close", async () => {
+      const sam = await startServer();
+      const primary = makePrimary(sam);
+      const subsession = await withTimeout(
+        primary.getOrCreateSubsession("closed-parent", "DATAGRAM", 13),
+      );
+      primary.close();
+      await withTimeout(subsession.close(), 200);
+      expect(
+        sam.commands.some((cmd) => cmd.name === "SESSION REMOVE"),
+      ).toBe(false);
+    });
+
+    it("still closes locally when SESSION REMOVE fails", async () => {
+      const sam = await startServer();
+      const primary = makePrimary(sam);
+      const subsession = await withTimeout(
+        primary.getOrCreateSubsession("remove-fail", "DATAGRAM", 13),
+      );
+      sam.sessionAddResult = "I2P_ERROR";
+      await expect(
+        withTimeout(subsession.close(), 300),
+      ).rejects.toThrow(/I2P_ERROR/);
+      // Local port/cache should be released so recreation succeeds.
+      sam.sessionAddResult = "OK";
+      const recreated = await withTimeout(
+        primary.getOrCreateSubsession("remove-fail", "DATAGRAM", 13),
+      );
+      expect(recreated).not.toBe(subsession);
+    });
+
     it("rejects invalid session option keys", async () => {
       const sam = await startServer();
       expect(
