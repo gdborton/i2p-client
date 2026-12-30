@@ -339,6 +339,37 @@ describe("SAM client with fake server", () => {
       expect((await withTimeout(dataPromise)).toString()).toBe("hello");
     });
 
+    it("accepts a STREAM ACCEPT connection targeting port 0", async () => {
+      const sam = await startServer();
+      const accept = new StreamAcceptSocket({
+        host: sam.host,
+        port: sam.port,
+        sessionId: "accept-port-zero",
+        fromPort: 13,
+      });
+      sockets.push(accept);
+      const pending = await sam.waitForPendingAccept("accept-port-zero");
+      let received = Buffer.alloc(0);
+      const dataPromise = new Promise<Buffer>((resolve) => {
+        accept.on("data", (chunk: Buffer) => {
+          received = Buffer.concat([received, chunk]);
+          resolve(received);
+        });
+      });
+      const streamPromise = new Promise<void>((resolve) => {
+        accept.once("stream", () => resolve());
+      });
+
+      sam.writeToConnection(
+        pending.connection,
+        "DEST FROM_PORT=0 TO_PORT=0\nhello",
+      );
+
+      await withTimeout(streamPromise);
+      expect(accept.getDestination()).toBe("DEST");
+      expect((await withTimeout(dataPromise)).toString()).toBe("hello");
+    });
+
     it("StreamSession emits the real destination and first payload", async () => {
       const sam = await startServer();
       const primary = makePrimary(sam);
@@ -422,6 +453,29 @@ describe("SAM client with fake server", () => {
         (cmd) => cmd.name === "SESSION ADD" && cmd.args.STYLE === "STREAM",
       );
       expect(addCommands).toHaveLength(1);
+    });
+
+    it("allocates unique default listen ports for multiple STREAM subsessions", async () => {
+      const sam = await startServer();
+      const primary = makePrimary(sam);
+
+      const first = await withTimeout(
+        primary.getOrCreateSubsession("first-app", "STREAM"),
+      );
+      const second = await withTimeout(
+        primary.getOrCreateSubsession("second-app", "STREAM"),
+      );
+      expect(first).not.toBe(second);
+      const addCommands = sam.commands.filter(
+        (cmd) => cmd.name === "SESSION ADD" && cmd.args.STYLE === "STREAM",
+      );
+      expect(addCommands).toHaveLength(2);
+      const listenPorts = addCommands.map(
+        (cmd) => cmd.args.LISTEN_PORT ?? cmd.args.FROM_PORT ?? "0",
+      );
+      expect(new Set(listenPorts).size).toBe(2);
+      expect(listenPorts).toContain("0");
+      expect(new Set(addCommands.map((cmd) => cmd.args.ID)).size).toBe(2);
     });
 
     it("rejects subsession names containing whitespace before sending commands", async () => {

@@ -20,7 +20,7 @@ export const createFetch = async (opts: {
   const fetchStreamSession = await session.getOrCreateSubsession(
     "i2p-fetch",
     "STREAM",
-    0,
+    65534,
   );
 
   const performRequest = async (

@@ -824,7 +824,12 @@ export class StreamAcceptSocket extends BaseSamSocket {
     const toPort = hasToPort
       ? parseInt(args.TO_PORT, 10)
       : this.fromPort || 0;
-    if (this.fromPort !== 0 && hasToPort && toPort !== this.fromPort) {
+    if (
+      this.fromPort !== 0 &&
+      hasToPort &&
+      toPort !== 0 &&
+      toPort !== this.fromPort
+    ) {
       // Not for this port; close the pending accept socket so the accept loop
       // can retry.
       this.expectingDestination = false;
@@ -1323,6 +1328,7 @@ type Subsession = StreamSession | RepliableDatagramSession | RawDatagramSession;
 export class PrimarySession {
   private subsessionMap = new Map<string, Promise<Subsession>>();
   private subsessions = new Set<Subsession>();
+  private usedStreamPorts = new Set<number>();
   private controlSocket: ControlSocket;
   private sessionId: number;
   private closed = false;
@@ -1375,33 +1381,61 @@ export class PrimarySession {
     if (this.closed) {
       throw new Error("PrimarySession is closed");
     }
-    const portKey = fromPort ?? 0;
-    const id =
-      portKey === 0
-        ? `${applicationName}-${type}-${this.sessionId}`
-        : `${applicationName}-${type}-${this.sessionId}-${portKey}`;
-    let subsessionPromise = this.subsessionMap.get(id);
-    if (!subsessionPromise) {
-      subsessionPromise = this.controlSocket
-        .addSession({
-          style: type as SessionType,
-          id,
-          fromPort,
-        })
-        .then((subsession) => {
-          if (this.closed) {
-            subsession.close();
-            throw new Error("PrimarySession is closed");
-          }
-          this.subsessions.add(subsession);
-          return subsession;
-        })
-        .catch((error) => {
-          this.subsessionMap.delete(id);
-          throw error;
-        });
-      this.subsessionMap.set(id, subsessionPromise);
+    const requestedPort = fromPort ?? 0;
+    const cacheKey = `${applicationName}:${type}:${requestedPort}`;
+    const existingSubsession = this.subsessionMap.get(cacheKey);
+    if (existingSubsession) {
+      return existingSubsession as Promise<
+        InstanceType<(typeof SessionMap)[T]>
+      >;
     }
+    let effectiveFromPort = fromPort;
+    let allocatedPort = requestedPort;
+    if (type === "STREAM" && requestedPort === 0) {
+      if (this.usedStreamPorts.has(0)) {
+        let candidate = 60000;
+        while (this.usedStreamPorts.has(candidate) && candidate <= 65534) {
+          candidate++;
+        }
+        if (candidate > 65534) {
+          throw new Error("No available default STREAM listen ports");
+        }
+        effectiveFromPort = candidate;
+        allocatedPort = candidate;
+      }
+    }
+    if (requestedPort !== 0) {
+      allocatedPort = requestedPort;
+    }
+    if (type === "STREAM") {
+      this.usedStreamPorts.add(allocatedPort);
+    }
+    const id =
+      allocatedPort === 0
+        ? `${applicationName}-${type}-${this.sessionId}`
+        : `${applicationName}-${type}-${this.sessionId}-${allocatedPort}`;
+    let subsessionPromise = this.controlSocket
+      .addSession({
+        style: type as SessionType,
+        id,
+        fromPort: effectiveFromPort,
+      })
+      .then((subsession) => {
+        if (this.closed) {
+          subsession.close();
+          throw new Error("PrimarySession is closed");
+        }
+        this.subsessions.add(subsession);
+        return subsession;
+      })
+      .catch((error) => {
+        this.subsessionMap.delete(cacheKey);
+        if (type === "STREAM") {
+          this.usedStreamPorts.delete(allocatedPort);
+        }
+        throw error;
+      });
+    this.subsessionMap.set(cacheKey, subsessionPromise);
     return subsessionPromise as Promise<InstanceType<(typeof SessionMap)[T]>>;
   }
 
@@ -1423,6 +1457,7 @@ export class PrimarySession {
       );
     }
     this.subsessionMap.clear();
+    this.usedStreamPorts.clear();
     this.controlSocket.close();
   }
 }
